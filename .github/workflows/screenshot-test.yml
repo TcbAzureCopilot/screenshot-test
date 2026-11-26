@@ -3,79 +3,88 @@ on: workflow_dispatch
 jobs:
   shot:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 10
     steps:
       - uses: actions/setup-node@v4
         with: { node-version: 20 }
       - run: npm init -y && npm i playwright
       - run: npx playwright install --with-deps chromium
-      - name: Take screenshots
+      - name: Diagnose 06
         run: |
-          cat > list.txt <<'EOF'
-          00a 對照-example https://www.example.com/
-          01 銀行官網 https://www.tcb-bank.com.tw/
-          02 合庫金控官網 https://www.tcfhc.com.tw/
-          03 個人網路銀行 https://cobank.tcb-bank.com.tw/TCB.TWNB.IDV.WEB/
-          04 網路銀行 https://cobank.tcb-bank.com.tw
-          05 網銀-信用卡金融卡專區 https://cobank.tcb-bank.com.tw/TCB.TWNB.IDV.NEW.WEB/General/cCardLogin
-          06 企業網路銀行 https://cobank.tcb-bank.com.tw/TCB.TWNB.CORP.WEB/
-          07 合庫銀行eATM https://eatm.tcb-bank.com.tw
-          08 金邊分行網銀 https://ebankkh.tcb-bank.com.tw:446
-          09 香港網銀入口 https://ebank.tcb-bank.com.hk/TCB.HKNB.CORP.WEB/bank.jsp
-          11 合作金庫全球金融網 https://feoi.tcb-bank.com.tw
-          12 智能客服 https://robot.tcb-bank.com.tw/Webhook/
-          13 媒體檔案傳輸系統 https://webftp.tcb-bank.com.tw/FileTrans/viewLoginDmz.action
-          14 學費代收系統 https://ars.tcb-bank.com.tw/
-          15 招標採購公告系統 https://ebulletin.tcb-bank.com.tw/bulletin-web/
-          16 線上取號 https://otn.tcb-bank.com.tw/ACweb/
-          17 數位學習 https://tcb-elearning.tcb-bank.com.tw/RWD/LoginPage.aspx
-          18 金庫幣 https://mpp.tcb-bank.com.tw/
-          19 Mpos https://mpos.tcb-bank.com.tw/erc/Login/Login.aspx
-          20 EPGW https://epgw.tcb-bank.com.tw/epgw-madm/
-          21 信託服務網 https://trusts.tcb-bank.com.tw/eTrust/
-          22 智能理財 https://irobo.tcb-bank.com.tw/irobo
-          23 財管系統滿意度調查 https://wms.tcb-bank.com.tw/
-          24 e帳單代收系統 https://ebilling.tcb-bank.com.tw
-          25 供應商查詢系統 https://mbbank.tcb-bank.com.tw/QSMS/
-          26 金融友善服務專區 https://cobank.tcb-bank.com.tw/TCB.DISABLED.IDV.WEB/accessibleHome/accessibleHome.html
-          27 票券保管銀行 https://ebills.tcb-bank.com.tw
-          28 新一代信貸系統 https://cobank.tcb-bank.com.tw/TCB.LOAN.SERVICE/PersonalLoan/Index
-          30 客戶臨櫃滿意度問卷 https://css.tcb-bank.com.tw/
-          EOF
           cat > shot.js <<'EOF'
           const { chromium } = require('playwright');
           const fs = require('fs');
-          const sites = fs.readFileSync('list.txt', 'utf8').trim().split('\n').map(l => l.trim().split(/\s+/));
           const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
+          const out = [];
+          const say = s => { console.log(s); out.push(s); };
+
+          function watch(p, tag) {
+            p.on('console', m => { if (['error', 'warning'].includes(m.type())) say('[' + tag + '] console.' + m.type() + ': ' + m.text().slice(0, 200)); });
+            p.on('pageerror', e => say('[' + tag + '] pageerror: ' + String(e.message).slice(0, 200)));
+            p.on('requestfailed', r => say('[' + tag + '] requestfailed: ' + r.url().slice(0, 150) + ' ' + (r.failure() ? r.failure().errorText : '')));
+            p.on('response', r => { if (r.status() >= 400) say('[' + tag + '] HTTP ' + r.status() + ': ' + r.url().slice(0, 150)); });
+          }
+
+          async function snaps(p, tag) {
+            let t = 0;
+            for (const w of [5000, 10000, 15000]) {
+              await p.waitForTimeout(w);
+              t += w / 1000;
+              await p.screenshot({ path: 'shots/' + tag + '_' + String(t).padStart(2, '0') + 's.png' });
+              const txt = await p.evaluate(() => document.body ? document.body.innerText.trim().replace(/\s+/g, ' ').slice(0, 80) : '(no body)').catch(() => '(evaluate失敗)');
+              say('[' + tag + '] ' + t + 's url=' + p.url() + ' 文字="' + txt + '"');
+            }
+          }
+
           (async () => {
             const b = await chromium.launch();
             fs.mkdirSync('shots', { recursive: true });
-            const rows = ['| # | 名稱 | 結果 | 階段 | HTTP | 最終網址或錯誤 |', '|---|---|---|---|---|---|'];
-            for (const [n, name, url] of sites) {
-              const ctx = await b.newContext({ viewport: { width: 1280, height: 800 }, userAgent: UA, ignoreHTTPSErrors: true });
+
+            // A：直接開網址
+            try {
+              say('== A 直接開網址 (1024x768) ==');
+              const ctx = await b.newContext({ viewport: { width: 1024, height: 768 }, userAgent: UA, ignoreHTTPSErrors: true });
               const p = await ctx.newPage();
-              let result = '', stage = '', status = '', info = '';
-              try {
-                stage = '送出請求';
-                const r = await p.goto(url, { timeout: 20000, waitUntil: 'commit' });
-                status = r ? r.status() : '';
-                stage = '等待載入';
-                await p.waitForLoadState('load', { timeout: 15000 }).catch(() => { stage = '載入逾時(仍截圖)'; });
-                await p.waitForTimeout(2000);
-                await p.screenshot({ path: 'shots/' + n + '.png' });
-                result = '已截圖';
-                info = p.url();
-              } catch (e) {
-                result = '失敗';
-                info = e.message.split('\n')[0];
-              }
-              info = String(info).replace(/\|/g, '/');
-              rows.push('| ' + [n, name, result, stage, status, info].join(' | ') + ' |');
-              console.log(n, name, result, stage, status, info);
+              watch(p, 'A');
+              const r = await p.goto('https://cobank.tcb-bank.com.tw/TCB.TWNB.CORP.WEB/', { timeout: 20000, waitUntil: 'commit' });
+              say('[A] HTTP ' + (r ? r.status() : ''));
+              await snaps(p, 'A');
               await ctx.close();
-            }
+            } catch (e) { say('[A] 失敗: ' + e.message.split('\n')[0]); }
+
+            // B：從入口頁點連結，擷取新視窗
+            try {
+              say('== B 從入口頁點連結 ==');
+              const ctx = await b.newContext({ viewport: { width: 1280, height: 800 }, userAgent: UA, ignoreHTTPSErrors: true });
+              const page = await ctx.newPage();
+              watch(page, 'B入口');
+              await page.goto('https://cobank.tcb-bank.com.tw', { timeout: 20000, waitUntil: 'commit' });
+              await page.waitForLoadState('load', { timeout: 15000 }).catch(() => say('[B入口] 載入逾時'));
+              await page.waitForTimeout(3000);
+              say('[B入口] url=' + page.url());
+              const link = page.locator('a[onclick*="TCB.TWNB.CORP.WEB"]').first();
+              const n = await page.locator('a[onclick*="TCB.TWNB.CORP.WEB"]').count();
+              say('[B入口] 找到連結數量: ' + n);
+              if (n > 0) {
+                let popup;
+                try {
+                  [popup] = await Promise.all([ctx.waitForEvent('page', { timeout: 10000 }), link.click({ timeout: 8000 })]);
+                } catch (e) {
+                  say('[B] 一般點擊失敗(' + e.message.split('\n')[0] + ')，改用 JS 點擊');
+                  [popup] = await Promise.all([ctx.waitForEvent('page', { timeout: 10000 }), link.evaluate(el => el.click())]);
+                }
+                watch(popup, 'B視窗');
+                await popup.setViewportSize({ width: 1024, height: 768 });
+                say('[B視窗] 開啟，url=' + popup.url());
+                const info = await popup.evaluate(() => ({ name: window.name, opener: !!window.opener })).catch(() => null);
+                say('[B視窗] window.name / opener: ' + JSON.stringify(info));
+                await snaps(popup, 'B');
+              }
+              await ctx.close();
+            } catch (e) { say('[B] 失敗: ' + e.message.split('\n')[0]); }
+
             await b.close();
-            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, rows.join('\n') + '\n');
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, '```\n' + out.join('\n') + '\n```\n');
           })();
           EOF
           node shot.js

@@ -1,59 +1,118 @@
-name: screenshot-test
+name: screenshot-all
 on: workflow_dispatch
 jobs:
   shot:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/setup-node@v4
         with: { node-version: 20 }
       - run: npm init -y && npm i playwright
       - run: npx playwright install --with-deps chromium
-      - name: curl 診斷
-        run: |
-          U='https://accessibility.tcb-bank.com.tw/accessibility/home'
-          H=accessibility.tcb-bank.com.tw
-          {
-            echo '```'
-            echo "Runner 對外 IP: $(curl -s -m 10 https://api.ipify.org || echo 取得失敗)"
-            echo '--- DNS ---'
-            getent ahostsv4 $H | head -2 || echo 'DNS查不到'
-            echo '--- curl ---'
-            curl -sS -o /dev/null -m 40 --connect-timeout 20 -A 'Mozilla/5.0' -w 'HTTP %{http_code} 連線%{time_connect}s TLS%{time_appconnect}s 總%{time_total}s 導向=%{redirect_url}\n' "$U" 2>&1 || true
-            echo '```'
-          } | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Playwright 測試
+      - name: Take screenshots
         run: |
           cat > shot.js <<'EOF'
           const { chromium } = require('playwright');
           const fs = require('fs');
           const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
-          const out = [];
-          const say = s => { console.log(s); out.push(s); };
+
+          // wait = 載入後額外等待秒數；tw = 使用 zh-TW 語言；mode = 'popup' 表示從入口頁點連結開新視窗
+          const sites = [
+            { n: '01', name: '銀行官網', url: 'https://www.tcb-bank.com.tw/' },
+            { n: '02', name: '合庫金控官網', url: 'https://www.tcfhc.com.tw/' },
+            { n: '03', name: '個人網路銀行', url: 'https://cobank.tcb-bank.com.tw/TCB.TWNB.IDV.WEB/' },
+            { n: '04', name: '網路銀行', url: 'https://cobank.tcb-bank.com.tw' },
+            { n: '05', name: '個人網銀-信用卡金融卡專區', url: 'https://cobank.tcb-bank.com.tw/TCB.TWNB.IDV.NEW.WEB/General/cCardLogin' },
+            { n: '06', name: '企業網路銀行', url: 'https://cobank.tcb-bank.com.tw', mode: 'popup', wait: 30 },
+            { n: '07', name: '合庫銀行eATM', url: 'https://eatm.tcb-bank.com.tw' },
+            { n: '08', name: '金邊分行網銀', url: 'https://ebankkh.tcb-bank.com.tw:446/TCB.PPNB.CORP.WEB/bank.jsp', tw: true },
+            { n: '09', name: '香港網銀入口', url: 'https://ebank.tcb-bank.com.hk/TCB.HKNB.CORP.WEB/bank.jsp' },
+            { n: '10', name: '大陸網銀', url: 'https://cobank.tcbbk.com.cn/TCB.CNNB.CORP.WEB/Home/Login', tw: true, wait: 15, timeout: 60000 },
+            { n: '11', name: '合作金庫全球金融網', url: 'https://feoi.tcb-bank.com.tw' },
+            { n: '12', name: '智能客服', url: 'https://robot.tcb-bank.com.tw/Webhook/', wait: 15 },
+            { n: '13', name: '媒體檔案傳輸系統', url: 'https://webftp.tcb-bank.com.tw/FileTrans/viewLoginDmz.action' },
+            { n: '14', name: '學費代收系統', url: 'https://ars.tcb-bank.com.tw/' },
+            { n: '16', name: '線上取號', url: 'https://otn.tcb-bank.com.tw/ACweb/' },
+            { n: '17', name: '數位學習', url: 'https://tcb-elearning.tcb-bank.com.tw/RWD/LoginPage.aspx' },
+            { n: '18', name: '金庫幣', url: 'https://mpp.tcb-bank.com.tw/', wait: 15 },
+            { n: '19', name: 'Mpos', url: 'https://mpos.tcb-bank.com.tw/erc/Login/Login.aspx' },
+            { n: '20', name: 'EPGW', url: 'https://epgw.tcb-bank.com.tw/epgw-madm/' },
+            { n: '21', name: '信託服務網', url: 'https://trusts.tcb-bank.com.tw/eTrust/' },
+            { n: '22', name: '智能理財', url: 'https://irobo.tcb-bank.com.tw/irobo' },
+            { n: '23', name: '財管系統滿意度調查', url: 'https://wms.tcb-bank.com.tw/' },
+            { n: '24', name: 'e帳單代收系統', url: 'https://ebilling.tcb-bank.com.tw' },
+            { n: '25', name: '供應商查詢系統', url: 'https://mbbank.tcb-bank.com.tw/QSMS/' },
+            { n: '26', name: '金融友善服務專區', url: 'https://accessibility.tcb-bank.com.tw/accessibility/home', tw: true, wait: 5 },
+            { n: '27', name: '票券保管銀行', url: 'https://ebills.tcb-bank.com.tw' },
+            { n: '28', name: '新一代信貸系統', url: 'https://cobank.tcb-bank.com.tw/TCB.LOAN.SERVICE/PersonalLoan/Index', wait: 10 },
+            { n: '30', name: '客戶臨櫃滿意度問卷', url: 'https://css.tcb-bank.com.tw/' }
+          ];
+
+          function newCtx(b, s, vp) {
+            const o = { viewport: vp || { width: 1280, height: 800 }, userAgent: UA, ignoreHTTPSErrors: true };
+            if (s.tw) {
+              o.locale = 'zh-TW';
+              o.timezoneId = 'Asia/Taipei';
+              o.extraHTTPHeaders = { 'Accept-Language': 'zh-TW,zh;q=0.9' };
+            }
+            return b.newContext(o);
+          }
+
+          async function shootNormal(b, s) {
+            const ctx = await newCtx(b, s);
+            const p = await ctx.newPage();
+            let status = '', note = '';
+            try {
+              const r = await p.goto(s.url, { timeout: s.timeout || 30000, waitUntil: 'commit' });
+              status = r ? r.status() : '';
+              await p.waitForLoadState('load', { timeout: 15000 }).catch(() => { note = '載入逾時(仍截圖)'; });
+              await p.waitForTimeout((s.wait || 3) * 1000);
+              await p.screenshot({ path: 'shots/' + s.n + '.png' });
+              return { ok: true, status, note, finalUrl: p.url() };
+            } catch (e) {
+              return { ok: false, status, note: e.message.split('\n')[0], finalUrl: '' };
+            } finally {
+              await ctx.close();
+            }
+          }
+
+          async function shootPopup(b, s) {
+            const ctx = await newCtx(b, s);
+            const page = await ctx.newPage();
+            try {
+              await page.goto(s.url, { timeout: 30000, waitUntil: 'commit' });
+              await page.waitForLoadState('load', { timeout: 15000 }).catch(() => {});
+              await page.waitForTimeout(3000);
+              const link = page.locator('a[onclick*="TCB.TWNB.CORP.WEB"]').first();
+              const [popup] = await Promise.all([
+                ctx.waitForEvent('page', { timeout: 10000 }),
+                link.evaluate(el => el.click())
+              ]);
+              await popup.setViewportSize({ width: 1024, height: 768 });
+              await popup.waitForTimeout((s.wait || 30) * 1000);
+              await popup.screenshot({ path: 'shots/' + s.n + '.png' });
+              return { ok: true, status: '', note: '新視窗', finalUrl: popup.url() };
+            } catch (e) {
+              return { ok: false, status: '', note: e.message.split('\n')[0], finalUrl: '' };
+            } finally {
+              await ctx.close();
+            }
+          }
+
           (async () => {
             const b = await chromium.launch();
             fs.mkdirSync('shots', { recursive: true });
-            const ctx = await b.newContext({ viewport: { width: 1280, height: 800 }, userAgent: UA, ignoreHTTPSErrors: true, locale: 'zh-TW', timezoneId: 'Asia/Taipei', extraHTTPHeaders: { 'Accept-Language': 'zh-TW,zh;q=0.9' } });
-            const p = await ctx.newPage();
-            p.on('requestfailed', r => say('requestfailed: ' + r.url().slice(0, 130) + ' ' + (r.failure() ? r.failure().errorText : '')));
-            p.on('response', r => { if (r.status() >= 400) say('HTTP ' + r.status() + ': ' + r.url().slice(0, 130)); });
-            const t0 = Date.now();
-            try {
-              const r = await p.goto('https://accessibility.tcb-bank.com.tw/accessibility/home', { timeout: 60000, waitUntil: 'commit' });
-              say('首次回應 HTTP ' + (r ? r.status() : '') + '，耗時 ' + ((Date.now() - t0) / 1000).toFixed(1) + ' 秒');
-              let t = 0;
-              for (const w of [5000, 10000, 15000]) {
-                await p.waitForTimeout(w);
-                t += w / 1000;
-                await p.screenshot({ path: 'shots/26new_' + String(t).padStart(2, '0') + 's.png' });
-                const txt = await p.evaluate(() => document.body ? document.body.innerText.trim().replace(/\s+/g, ' ').slice(0, 100) : '(no body)').catch(() => '(evaluate失敗)');
-                say(t + 's url=' + p.url() + ' 文字="' + txt + '"');
-              }
-            } catch (e) {
-              say('失敗（' + ((Date.now() - t0) / 1000).toFixed(1) + ' 秒）: ' + e.message.split('\n')[0]);
+            const rows = ['| # | 名稱 | 結果 | HTTP | 備註 | 最終網址 |', '|---|---|---|---|---|---|'];
+            for (const s of sites) {
+              const t0 = Date.now();
+              const r = s.mode === 'popup' ? await shootPopup(b, s) : await shootNormal(b, s);
+              const sec = ((Date.now() - t0) / 1000).toFixed(0);
+              const line = [s.n, s.name, r.ok ? '已截圖' : '失敗', r.status, (r.note || '') + ' (' + sec + 's)', r.finalUrl].join(' | ').replace(/\n/g, ' ');
+              rows.push('| ' + line + ' |');
+              console.log(line);
             }
             await b.close();
-            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, '```\n' + out.join('\n') + '\n```\n');
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, rows.join('\n') + '\n');
           })();
           EOF
           node shot.js

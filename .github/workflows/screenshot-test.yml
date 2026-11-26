@@ -1,22 +1,28 @@
 name: screenshot-all
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  # 需要排程時，取消下面三行的註解。UTC 00:00 = 台灣 08:00，週一到週五
+  # schedule:
+  #   - cron: '0 0 * * 1-5'
 jobs:
   shot:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/setup-node@v4
         with: { node-version: 20 }
       - run: npm init -y && npm i playwright
       - run: npx playwright install --with-deps chromium
+
       - name: Take screenshots
+        id: shot
         run: |
           cat > shot.js <<'EOF'
           const { chromium } = require('playwright');
           const fs = require('fs');
           const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
+          const MIN_BYTES = 10 * 1024; // 小於此大小視為疑似空白，可自行調整
 
-          // wait = 載入後額外等待秒數；tw = 使用 zh-TW 語言；mode = 'popup' 表示從入口頁點連結開新視窗
           const sites = [
             { n: '01', name: '銀行官網', url: 'https://www.tcb-bank.com.tw/' },
             { n: '02', name: '合庫金控官網', url: 'https://www.tcfhc.com.tw/' },
@@ -48,8 +54,8 @@ jobs:
             { n: '30', name: '客戶臨櫃滿意度問卷', url: 'https://css.tcb-bank.com.tw/' }
           ];
 
-          function newCtx(b, s, vp) {
-            const o = { viewport: vp || { width: 1280, height: 800 }, userAgent: UA, ignoreHTTPSErrors: true };
+          function newCtx(b, s) {
+            const o = { viewport: { width: 1280, height: 800 }, userAgent: UA, ignoreHTTPSErrors: true };
             if (s.tw) {
               o.locale = 'zh-TW';
               o.timezoneId = 'Asia/Taipei';
@@ -68,7 +74,8 @@ jobs:
               await p.waitForLoadState('load', { timeout: 15000 }).catch(() => { note = '載入逾時(仍截圖)'; });
               await p.waitForTimeout((s.wait || 3) * 1000);
               await p.screenshot({ path: 'shots/' + s.n + '.png' });
-              return { ok: true, status, note, finalUrl: p.url() };
+              const ok = !(status && status >= 400);
+              return { ok, status, note: ok ? note : 'HTTP ' + status, finalUrl: p.url() };
             } catch (e) {
               return { ok: false, status, note: e.message.split('\n')[0], finalUrl: '' };
             } finally {
@@ -99,25 +106,109 @@ jobs:
             }
           }
 
+          const esc = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
           (async () => {
             const b = await chromium.launch();
             fs.mkdirSync('shots', { recursive: true });
-            const rows = ['| # | 名稱 | 結果 | HTTP | 備註 | 最終網址 |', '|---|---|---|---|---|---|'];
+            const res = [];
             for (const s of sites) {
-              const t0 = Date.now();
-              const r = s.mode === 'popup' ? await shootPopup(b, s) : await shootNormal(b, s);
-              const sec = ((Date.now() - t0) / 1000).toFixed(0);
-              const line = [s.n, s.name, r.ok ? '已截圖' : '失敗', r.status, (r.note || '') + ' (' + sec + 's)', r.finalUrl].join(' | ').replace(/\n/g, ' ');
-              rows.push('| ' + line + ' |');
-              console.log(line);
+              const f = 'shots/' + s.n + '.png';
+              if (fs.existsSync(f)) fs.unlinkSync(f);
+              const run = () => (s.mode === 'popup' ? shootPopup(b, s) : shootNormal(b, s));
+              let r = await run();
+              let tries = 1;
+              if (!r.ok) {
+                await new Promise(x => setTimeout(x, 5000));
+                r = await run();
+                tries = 2;
+              }
+              const size = fs.existsSync(f) ? fs.statSync(f).size : 0;
+              let state = r.ok ? '正常' : '失敗';
+              if (r.ok && size < MIN_BYTES) state = '疑似空白';
+              res.push({ n: s.n, name: s.name, state, status: r.status, note: r.note, tries, size, url: s.url });
+              console.log([s.n, s.name, state, r.status, r.note, 'tries=' + tries, 'size=' + size].join(' | '));
             }
             await b.close();
-            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, rows.join('\n') + '\n');
+
+            const total = res.length;
+            const bad = res.filter(x => x.state !== '正常');
+            const okCount = total - bad.length;
+            const now = new Date().toLocaleString('zh-TW', { timeZone: 'Asia/Taipei', hour12: false });
+            const subject = (bad.length ? '【異常 ' + bad.length + '】' : '') + '網站截圖檢核 ' + now + ' 正常 ' + okCount + '/' + total;
+
+            // Teams 信件內文（HTML）
+            let html = '<p><b>' + esc(subject) + '</b></p>';
+            if (bad.length) {
+              html += '<p style="color:#c00"><b>異常項目：</b>' + bad.map(x => esc(x.n + ' ' + x.name + '（' + x.state + '）')).join('、') + '</p>';
+            }
+            html += '<table border="1" cellpadding="4" cellspacing="0" style="border-collapse:collapse;font-size:13px">';
+            html += '<tr><th>#</th><th>名稱</th><th>結果</th><th>HTTP</th><th>備註</th><th>重試</th></tr>';
+            for (const x of res) {
+              const c = x.state === '正常' ? '' : ' style="background:#fdd"';
+              html += '<tr' + c + '><td>' + x.n + '</td><td>' + esc(x.name) + '</td><td>' + x.state + '</td><td>' + x.status + '</td><td>' + esc(x.note || '') + '</td><td>' + (x.tries > 1 ? '是' : '') + '</td></tr>';
+            }
+            html += '</table><p>附件檔名為編號，例如 06.png 對應上表 06。</p>';
+            fs.writeFileSync('report.html', '<html><body>' + html + '</body></html>');
+
+            // GitHub Summary
+            let md = '### ' + subject + '\n\n| # | 名稱 | 結果 | HTTP | 備註 | 重試 | 檔案大小 |\n|---|---|---|---|---|---|---|\n';
+            for (const x of res) {
+              md += '| ' + [x.n, x.name, x.state, x.status, String(x.note || '').replace(/\|/g, '/'), x.tries > 1 ? '是' : '', x.size].join(' | ') + ' |\n';
+            }
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);
+
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'failed=' + bad.length + '\nsubject=' + subject + '\n');
           })();
           EOF
           node shot.js
+
+      - name: 分成兩封（頻道信件附件上限 20 個）
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p mail/a mail/b
+          ls shots/*.png 2>/dev/null | sort | head -n 14 | xargs -r -I{} cp {} mail/a/
+          ls shots/*.png 2>/dev/null | sort | tail -n +15 | xargs -r -I{} cp {} mail/b/
+
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
           name: screenshots
           path: shots/
+
+      - name: 寄到 Teams 頻道（1/2）
+        if: ${{ !cancelled() }}
+        uses: dawidd6/action-send-mail@v4
+        with:
+          server_address: ${{ secrets.MAIL_SERVER }}
+          server_port: ${{ secrets.MAIL_PORT }}
+          username: ${{ secrets.MAIL_USER }}      # 內部 SMTP 免驗證時，刪除 username 與 password 兩行
+          password: ${{ secrets.MAIL_PASS }}
+          from: ${{ secrets.MAIL_FROM }}
+          to: ${{ secrets.TEAMS_CHANNEL_EMAIL }}
+          subject: ${{ steps.shot.outputs.subject }} (1/2)
+          html_body: file://report.html
+          attachments: mail/a/*.png
+
+      - name: 寄到 Teams 頻道（2/2）
+        if: ${{ !cancelled() && hashFiles('mail/b/*.png') != '' }}
+        uses: dawidd6/action-send-mail@v4
+        with:
+          server_address: ${{ secrets.MAIL_SERVER }}
+          server_port: ${{ secrets.MAIL_PORT }}
+          username: ${{ secrets.MAIL_USER }}
+          password: ${{ secrets.MAIL_PASS }}
+          from: ${{ secrets.MAIL_FROM }}
+          to: ${{ secrets.TEAMS_CHANNEL_EMAIL }}
+          subject: ${{ steps.shot.outputs.subject }} (2/2)
+          body: 接續上一封，附件為其餘截圖，編號對應上一封的結果表。
+          attachments: mail/b/*.png
+
+      - name: 檢核結果（有異常就讓工作流程失敗，觸發 GitHub 失敗通知）
+        if: ${{ !cancelled() }}
+        run: |
+          F="${{ steps.shot.outputs.failed }}"
+          if [ "$F" != "0" ]; then
+            echo "有異常項目：$F（空值表示截圖步驟本身出錯）"
+            exit 1
+          fi

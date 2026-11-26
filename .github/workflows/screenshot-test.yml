@@ -1,84 +1,65 @@
 name: screenshot-test
 on: workflow_dispatch
 jobs:
-  shot:
+  diagnose:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
     steps:
-      - uses: actions/setup-node@v4
-        with: { node-version: 20 }
-      - run: npm init -y && npm i playwright
-      - run: npx playwright install --with-deps chromium
-      - name: Take screenshots
+      - name: Diagnose
         run: |
-          cat > shot.js <<'EOF'
-          const { chromium } = require('playwright');
-          const fs = require('fs');
-          const sites = [
-            ['銀行官網','https://www.tcb-bank.com.tw/'],
-            ['合庫金控官網','https://www.tcfhc.com.tw/'],
-            ['個人網路銀行','https://cobank.tcb-bank.com.tw/TCB.TWNB.IDV.WEB/'],
-            ['網路銀行','https://cobank.tcb-bank.com.tw'],
-            ['個人網銀-信用卡/金融卡專區','https://cobank.tcb-bank.com.tw/TCB.TWNB.IDV.NEW.WEB/General/cCardLogin'],
-            ['企業網路銀行','https://cobank.tcb-bank.com.tw/TCB.TWNB.CORP.WEB/'],
-            ['合庫銀行eATM','https://eatm.tcb-bank.com.tw'],
-            ['金邊分行網銀','https://ebankkh.tcb-bank.com.tw:446'],
-            ['香港網銀入口','https://ebank.tcb-bank.com.hk/TCB.HKNB.CORP.WEB/bank.jsp'],
-            ['大陸網銀','https://cobank.tcbbk.com.cn'],
-            ['合作金庫全球金融網','https://feoi.tcb-bank.com.tw'],
-            ['智能客服','https://robot.tcb-bank.com.tw/Webhook/'],
-            ['媒體檔案傳輸系統','https://webftp.tcb-bank.com.tw/FileTrans/viewLoginDmz.action'],
-            ['學費代收系統','https://ars.tcb-bank.com.tw/'],
-            ['招標採購公告系統','https://ebulletin.tcb-bank.com.tw/bulletin-web/'],
-            ['線上取號','https://otn.tcb-bank.com.tw/ACweb/'],
-            ['數位學習','https://tcb-elearning.tcb-bank.com.tw/RWD/LoginPage.aspx'],
-            ['金庫幣','https://mpp.tcb-bank.com.tw/'],
-            ['Mpos','https://mpos.tcb-bank.com.tw/erc/Login/Login.aspx'],
-            ['EPGW','https://epgw.tcb-bank.com.tw/epgw-madm/'],
-            ['信託服務網','https://trusts.tcb-bank.com.tw/eTrust/'],
-            ['智能理財','https://irobo.tcb-bank.com.tw/irobo'],
-            ['財管系統滿意度調查','https://wms.tcb-bank.com.tw/'],
-            ['e帳單代收系統','https://ebilling.tcb-bank.com.tw'],
-            ['供應商查詢系統','https://mbbank.tcb-bank.com.tw/QSMS/'],
-            ['金融友善服務專區','https://cobank.tcb-bank.com.tw/TCB.DISABLED.IDV.WEB/accessibleHome/accessibleHome.html'],
-            ['票券保管銀行','https://ebills.tcb-bank.com.tw'],
-            ['新一代信貸系統','https://cobank.tcb-bank.com.tw/TCB.LOAN.SERVICE/PersonalLoan/Index'],
-            ['跨境支付-特約商店後台','https://copay.tcb-bank.com.tw/fesnetMP2/'],
-            ['客戶臨櫃滿意度問卷','https://css.tcb-bank.com.tw/']
-          ];
-          (async () => {
-            const b = await chromium.launch();
-            fs.mkdirSync('shots', { recursive: true });
-            const rows = ['| # | 名稱 | 結果 | HTTP | 最終網址或錯誤 |', '|---|---|---|---|---|'];
-            for (let i = 0; i < sites.length; i++) {
-              const [name, url] = sites[i];
-              const n = String(i + 1).padStart(2, '0');
-              const ctx = await b.newContext({ viewport: { width: 1280, height: 800 } });
-              const p = await ctx.newPage();
-              let result = '', status = '', info = '';
-              try {
-                const r = await p.goto(url, { timeout: 20000, waitUntil: 'domcontentloaded' });
-                status = r ? r.status() : '';
-                await p.waitForTimeout(2000);
-                await p.screenshot({ path: 'shots/' + n + '.png' });
-                result = (status && status >= 400) ? '已截圖(HTTP錯誤頁)' : '已截圖';
-                info = p.url();
-              } catch (e) {
-                result = '失敗';
-                info = e.message.split('\n')[0];
-              }
-              info = String(info).replace(/\|/g, '/');
-              rows.push('| ' + n + ' | ' + name + ' | ' + result + ' | ' + status + ' | ' + info + ' |');
-              console.log(n, name, result, status, info);
-              await ctx.close();
-            }
-            await b.close();
-            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, rows.join('\n') + '\n');
-          })();
+          cat > check.sh <<'EOF'
+          #!/bin/bash
+          n="$1"; name="$2"; url="$3"
+          host=$(echo "$url" | sed -E 's#^https?://([^/:]+).*#\1#')
+          ip=$(getent ahostsv4 "$host" | awk 'NR==1{print $1}')
+          [ -z "$ip" ] && ip="DNS查不到"
+          out=$(curl -sS -o /dev/null -m 15 --connect-timeout 8 -A "Mozilla/5.0" \
+            -w '%{http_code} / 連線%{time_connect}s / TLS%{time_appconnect}s / 總%{time_total}s' \
+            "$url" 2>"err_$n.txt")
+          rc=$?
+          err=$(tr '\n' ' ' < "err_$n.txt" | sed 's/|/\//g')
+          echo "| $n | $name | $host | $ip | $rc | $out | $err |" > "results/$n.txt"
           EOF
-          node shot.js
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: screenshots
-          path: shots/
+          mkdir -p results
+          cat > list.txt <<'EOF'
+          00a 對照-example https://www.example.com/
+          00b 對照-google https://www.google.com/
+          01 銀行官網 https://www.tcb-bank.com.tw/
+          02 合庫金控官網 https://www.tcfhc.com.tw/
+          03 個人網路銀行 https://cobank.tcb-bank.com.tw/TCB.TWNB.IDV.WEB/
+          04 網路銀行 https://cobank.tcb-bank.com.tw
+          05 個人網銀-信用卡金融卡專區 https://cobank.tcb-bank.com.tw/TCB.TWNB.IDV.NEW.WEB/General/cCardLogin
+          06 企業網路銀行 https://cobank.tcb-bank.com.tw/TCB.TWNB.CORP.WEB/
+          07 合庫銀行eATM https://eatm.tcb-bank.com.tw
+          08 金邊分行網銀 https://ebankkh.tcb-bank.com.tw:446
+          09 香港網銀入口 https://ebank.tcb-bank.com.hk/TCB.HKNB.CORP.WEB/bank.jsp
+          10 大陸網銀 https://cobank.tcbbk.com.cn
+          11 合作金庫全球金融網 https://feoi.tcb-bank.com.tw
+          12 智能客服 https://robot.tcb-bank.com.tw/Webhook/
+          13 媒體檔案傳輸系統 https://webftp.tcb-bank.com.tw/FileTrans/viewLoginDmz.action
+          14 學費代收系統 https://ars.tcb-bank.com.tw/
+          15 招標採購公告系統 https://ebulletin.tcb-bank.com.tw/bulletin-web/
+          16 線上取號 https://otn.tcb-bank.com.tw/ACweb/
+          17 數位學習 https://tcb-elearning.tcb-bank.com.tw/RWD/LoginPage.aspx
+          18 金庫幣 https://mpp.tcb-bank.com.tw/
+          19 Mpos https://mpos.tcb-bank.com.tw/erc/Login/Login.aspx
+          20 EPGW https://epgw.tcb-bank.com.tw/epgw-madm/
+          21 信託服務網 https://trusts.tcb-bank.com.tw/eTrust/
+          22 智能理財 https://irobo.tcb-bank.com.tw/irobo
+          23 財管系統滿意度調查 https://wms.tcb-bank.com.tw/
+          24 e帳單代收系統 https://ebilling.tcb-bank.com.tw
+          25 供應商查詢系統 https://mbbank.tcb-bank.com.tw/QSMS/
+          26 金融友善服務專區 https://cobank.tcb-bank.com.tw/TCB.DISABLED.IDV.WEB/accessibleHome/accessibleHome.html
+          27 票券保管銀行 https://ebills.tcb-bank.com.tw
+          28 新一代信貸系統 https://cobank.tcb-bank.com.tw/TCB.LOAN.SERVICE/PersonalLoan/Index
+          29 跨境支付-特約商店後台 https://copay.tcb-bank.com.tw/fesnetMP2/
+          30 客戶臨櫃滿意度問卷 https://css.tcb-bank.com.tw/
+          EOF
+          xargs -P 8 -L 1 bash check.sh < list.txt
+          {
+            echo "Runner 對外 IP: $(curl -s -m 10 https://api.ipify.org || echo 取得失敗)"
+            echo
+            echo "| # | 名稱 | 主機 | 解析IP | curl代碼 | HTTP / 耗時 | 錯誤訊息 |"
+            echo "|---|---|---|---|---|---|---|"
+            cat results/*.txt
+          } | tee -a "$GITHUB_STEP_SUMMARY"

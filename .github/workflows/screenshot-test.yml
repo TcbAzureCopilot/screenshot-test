@@ -14,21 +14,46 @@ jobs:
       - run: npm init -y && npm i playwright
       - run: npx playwright install --with-deps chromium
 
-      - name: 截圖 26 並產生要送出的 JSON
+      - name: 截圖並產生要送出的 JSON
         run: |
           cat > one.js <<'EOF'
           const { chromium } = require('playwright');
           const fs = require('fs');
-          (async () => {
-            const b = await chromium.launch();
+          const TARGET = 'https://accessibility.tcb-bank.com.tw/accessibility/home';
+          const FALLBACK = 'https://www.example.com/';
+
+          async function shoot(b, url) {
             const ctx = await b.newContext({ viewport: { width: 1280, height: 800 }, locale: 'zh-TW' });
             const p = await ctx.newPage();
-            await p.goto('https://accessibility.tcb-bank.com.tw/accessibility/home', { timeout: 30000, waitUntil: 'commit' });
-            await p.waitForTimeout(5000);
-            const buf = await p.screenshot();
+            try {
+              await p.goto(url, { timeout: 20000, waitUntil: 'commit' });
+              await p.waitForTimeout(5000);
+              return await p.screenshot();
+            } finally {
+              await ctx.close();
+            }
+          }
+
+          (async () => {
+            const b = await chromium.launch();
+            let buf = null, used = '', last = '';
+            for (let i = 1; i <= 3 && !buf; i++) {
+              try {
+                buf = await shoot(b, TARGET);
+                used = '銀行網站';
+              } catch (e) {
+                last = e.message.split('\n')[0];
+                console.log('第 ' + i + ' 次失敗：' + last);
+              }
+            }
+            if (!buf) {
+              buf = await shoot(b, FALLBACK);
+              used = '備援 example.com';
+            }
             await b.close();
+            console.log('使用：' + used);
             const payload = {
-              title: '26 金融友善服務專區（圖片測試）',
+              title: '26 金融友善服務專區（圖片測試，來源：' + used + '）',
               contentType: 'image/png',
               contentBytes: buf.toString('base64')
             };
@@ -38,7 +63,7 @@ jobs:
           EOF
           node one.js
 
-      - name: 送到 Teams（圖片專用 webhook）
+      - name: 送到 Power Automate（圖片專用 webhook）
         env:
           IMAGE_WEBHOOK_URL: ${{ secrets.TEAMS_IMAGE_WEBHOOK_URL }}
         run: |

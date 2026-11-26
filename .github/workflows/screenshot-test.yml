@@ -9,24 +9,31 @@ jobs:
         with: { node-version: 20 }
       - run: npm init -y && npm i playwright
       - run: npx playwright install --with-deps chromium
-      - name: curl 診斷
+      - name: 網路診斷 15
         run: |
-          U='https://cobank.tcbbk.com.cn/TCB.CNNB.CORP.WEB/Home/Login'
+          H=ebulletin.tcb-bank.com.tw
           {
             echo '```'
-            echo '--- curl 預設 ---'
-            curl -sS -o /dev/null -m 60 -w 'HTTP %{http_code} 連線%{time_connect}s TLS%{time_appconnect}s 總%{time_total}s\n' "$U" 2>&1 || true
-            echo '--- curl 允許舊版重新協商（僅診斷） ---'
-            curl -sS -o /dev/null -m 60 --ssl-allow-unsafe-legacy-renegotiation -w 'HTTP %{http_code} 連線%{time_connect}s TLS%{time_appconnect}s 總%{time_total}s\n' "$U" 2>&1 || true
+            echo "Runner 對外 IP: $(curl -s -m 10 https://api.ipify.org || echo 取得失敗)"
+            echo "--- DNS ---"
+            getent ahosts $H | head -6
+            IP=$(getent ahostsv4 $H | awk 'NR==1{print $1}')
+            echo "--- TCP 443 ($IP) ---"
+            for i in 1 2 3; do timeout 15 bash -c "</dev/tcp/$IP/443" 2>&1 && echo "第$i次 開啟" || echo "第$i次 失敗或逾時"; done
+            echo "--- TCP 80 ($IP) ---"
+            for i in 1 2 3; do timeout 15 bash -c "</dev/tcp/$IP/80" 2>&1 && echo "第$i次 開啟" || echo "第$i次 失敗或逾時"; done
+            echo "--- curl https，連線逾時 30 秒 ---"
+            curl -sS -o /dev/null -m 60 --connect-timeout 30 -A 'Mozilla/5.0' -w 'HTTP %{http_code} 連線%{time_connect}s TLS%{time_appconnect}s 總%{time_total}s\n' "https://$H/bulletin-web/" 2>&1 || true
+            echo "--- curl http，連線逾時 30 秒 ---"
+            curl -sS -o /dev/null -m 60 --connect-timeout 30 -A 'Mozilla/5.0' -w 'HTTP %{http_code} 連線%{time_connect}s 總%{time_total}s\n' "http://$H/bulletin-web/" 2>&1 || true
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Playwright 測 10
+      - name: Playwright 測 15
         run: |
           cat > shot.js <<'EOF'
           const { chromium } = require('playwright');
           const fs = require('fs');
           const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
-          const URL10 = 'https://cobank.tcbbk.com.cn/TCB.CNNB.CORP.WEB/Home/Login';
           const out = [];
           const say = s => { console.log(s); out.push(s); };
           (async () => {
@@ -35,21 +42,20 @@ jobs:
             const ctx = await b.newContext({ viewport: { width: 1280, height: 800 }, userAgent: UA, ignoreHTTPSErrors: true, locale: 'zh-TW', timezoneId: 'Asia/Taipei', extraHTTPHeaders: { 'Accept-Language': 'zh-TW,zh;q=0.9' } });
             const p = await ctx.newPage();
             p.on('requestfailed', r => say('requestfailed: ' + r.url().slice(0, 130) + ' ' + (r.failure() ? r.failure().errorText : '')));
-            p.on('response', r => { if (r.status() >= 400) say('HTTP ' + r.status() + ': ' + r.url().slice(0, 130)); });
             const t0 = Date.now();
             try {
-              const r = await p.goto(URL10, { timeout: 60000, waitUntil: 'commit' });
+              const r = await p.goto('https://ebulletin.tcb-bank.com.tw/bulletin-web/', { timeout: 90000, waitUntil: 'commit' });
               say('首次回應 HTTP ' + (r ? r.status() : '') + '，耗時 ' + ((Date.now() - t0) / 1000).toFixed(1) + ' 秒');
               let t = 0;
-              for (const w of [5000, 10000, 15000, 30000]) {
+              for (const w of [5000, 10000]) {
                 await p.waitForTimeout(w);
                 t += w / 1000;
-                await p.screenshot({ path: 'shots/10_' + String(t).padStart(2, '0') + 's.png' });
+                await p.screenshot({ path: 'shots/15_' + String(t).padStart(2, '0') + 's.png' });
                 const txt = await p.evaluate(() => document.body ? document.body.innerText.trim().replace(/\s+/g, ' ').slice(0, 100) : '(no body)').catch(() => '(evaluate失敗)');
                 say(t + 's url=' + p.url() + ' 文字="' + txt + '"');
               }
             } catch (e) {
-              say('10 失敗（' + ((Date.now() - t0) / 1000).toFixed(1) + ' 秒）: ' + e.message.split('\n')[0]);
+              say('15 失敗（' + ((Date.now() - t0) / 1000).toFixed(1) + ' 秒）: ' + e.message.split('\n')[0]);
             }
             await b.close();
             fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, '```\n' + out.join('\n') + '\n```\n');

@@ -1,216 +1,54 @@
-name: screenshot-all
-on:
-  workflow_dispatch:
-  # 需要排程時，取消下面三行的註解。UTC 00:00 = 台灣 08:00，週一到週五
-  # schedule:
-  #   - cron: '0 0 * * 1-5'
+name: screenshot-image-test
+on: workflow_dispatch
 
 permissions:
   contents: read
 
 jobs:
-  shot:
+  test:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
-    env:
-      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    timeout-minutes: 10
     steps:
       - uses: actions/setup-node@v4
         with: { node-version: 20 }
       - run: npm init -y && npm i playwright
       - run: npx playwright install --with-deps chromium
 
-      - name: Take screenshots
-        id: shot
+      - name: 截圖 26 並產生要送出的 JSON
         run: |
-          cat > shot.js <<'EOF'
+          cat > one.js <<'EOF'
           const { chromium } = require('playwright');
           const fs = require('fs');
-          const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
-          const MIN_BYTES = 10 * 1024; // 小於此大小視為疑似空白，可自行調整
-
-          const sites = [
-            { n: '01', name: '銀行官網', url: 'https://www.tcb-bank.com.tw/' },
-            { n: '02', name: '合庫金控官網', url: 'https://www.tcfhc.com.tw/' },
-            { n: '03', name: '個人網路銀行', url: 'https://cobank.tcb-bank.com.tw/TCB.TWNB.IDV.WEB/' },
-            { n: '04', name: '網路銀行', url: 'https://cobank.tcb-bank.com.tw' },
-            { n: '05', name: '個人網銀-信用卡金融卡專區', url: 'https://cobank.tcb-bank.com.tw/TCB.TWNB.IDV.NEW.WEB/General/cCardLogin' },
-            { n: '06', name: '企業網路銀行', url: 'https://cobank.tcb-bank.com.tw', mode: 'popup', wait: 30 },
-            { n: '07', name: '合庫銀行eATM', url: 'https://eatm.tcb-bank.com.tw' },
-            { n: '08', name: '金邊分行網銀', url: 'https://ebankkh.tcb-bank.com.tw:446/TCB.PPNB.CORP.WEB/bank.jsp', tw: true },
-            { n: '09', name: '香港網銀入口', url: 'https://ebank.tcb-bank.com.hk/TCB.HKNB.CORP.WEB/bank.jsp' },
-            { n: '10', name: '大陸網銀', url: 'https://cobank.tcbbk.com.cn/TCB.CNNB.CORP.WEB/Home/Login', tw: true, wait: 15, timeout: 60000 },
-            { n: '11', name: '合作金庫全球金融網', url: 'https://feoi.tcb-bank.com.tw' },
-            { n: '12', name: '智能客服', url: 'https://robot.tcb-bank.com.tw/Webhook/', wait: 15 },
-            { n: '13', name: '媒體檔案傳輸系統', url: 'https://webftp.tcb-bank.com.tw/FileTrans/viewLoginDmz.action' },
-            { n: '14', name: '學費代收系統', url: 'https://ars.tcb-bank.com.tw/' },
-            { n: '16', name: '線上取號', url: 'https://otn.tcb-bank.com.tw/ACweb/' },
-            { n: '17', name: '數位學習', url: 'https://tcb-elearning.tcb-bank.com.tw/RWD/LoginPage.aspx' },
-            { n: '18', name: '金庫幣', url: 'https://mpp.tcb-bank.com.tw/', wait: 15 },
-            { n: '19', name: 'Mpos', url: 'https://mpos.tcb-bank.com.tw/erc/Login/Login.aspx' },
-            { n: '20', name: 'EPGW', url: 'https://epgw.tcb-bank.com.tw/epgw-madm/' },
-            { n: '21', name: '信託服務網', url: 'https://trusts.tcb-bank.com.tw/eTrust/' },
-            { n: '22', name: '智能理財', url: 'https://irobo.tcb-bank.com.tw/irobo' },
-            { n: '23', name: '財管系統滿意度調查', url: 'https://wms.tcb-bank.com.tw/' },
-            { n: '24', name: 'e帳單代收系統', url: 'https://ebilling.tcb-bank.com.tw' },
-            { n: '25', name: '供應商查詢系統', url: 'https://mbbank.tcb-bank.com.tw/QSMS/' },
-            { n: '26', name: '金融友善服務專區', url: 'https://accessibility.tcb-bank.com.tw/accessibility/home', tw: true, wait: 5 },
-            { n: '27', name: '票券保管銀行', url: 'https://ebills.tcb-bank.com.tw' },
-            { n: '28', name: '新一代信貸系統', url: 'https://cobank.tcb-bank.com.tw/TCB.LOAN.SERVICE/PersonalLoan/Index', wait: 10 },
-            { n: '30', name: '客戶臨櫃滿意度問卷', url: 'https://css.tcb-bank.com.tw/' }
-          ];
-
-          function newCtx(b, s) {
-            const o = { viewport: { width: 1280, height: 800 }, userAgent: UA, ignoreHTTPSErrors: true };
-            if (s.tw) {
-              o.locale = 'zh-TW';
-              o.timezoneId = 'Asia/Taipei';
-              o.extraHTTPHeaders = { 'Accept-Language': 'zh-TW,zh;q=0.9' };
-            }
-            return b.newContext(o);
-          }
-
-          async function shootNormal(b, s) {
-            const ctx = await newCtx(b, s);
-            const p = await ctx.newPage();
-            let status = '', note = '';
-            try {
-              const r = await p.goto(s.url, { timeout: s.timeout || 30000, waitUntil: 'commit' });
-              status = r ? r.status() : '';
-              await p.waitForLoadState('load', { timeout: 15000 }).catch(() => { note = '載入逾時(仍截圖)'; });
-              await p.waitForTimeout((s.wait || 3) * 1000);
-              await p.screenshot({ path: 'shots/' + s.n + '.png' });
-              const ok = !(status && status >= 400);
-              return { ok: ok, status: status, note: ok ? note : 'HTTP ' + status };
-            } catch (e) {
-              return { ok: false, status: status, note: e.message.split('\n')[0] };
-            } finally {
-              await ctx.close();
-            }
-          }
-
-          async function shootPopup(b, s) {
-            const ctx = await newCtx(b, s);
-            const page = await ctx.newPage();
-            try {
-              await page.goto(s.url, { timeout: 30000, waitUntil: 'commit' });
-              await page.waitForLoadState('load', { timeout: 15000 }).catch(() => {});
-              await page.waitForTimeout(3000);
-              const link = page.locator('a[onclick*="TCB.TWNB.CORP.WEB"]').first();
-              const results = await Promise.all([
-                ctx.waitForEvent('page', { timeout: 10000 }),
-                link.evaluate(el => el.click())
-              ]);
-              const popup = results[0];
-              await popup.setViewportSize({ width: 1024, height: 768 });
-              await popup.waitForTimeout((s.wait || 30) * 1000);
-              await popup.screenshot({ path: 'shots/' + s.n + '.png' });
-              return { ok: true, status: '', note: '新視窗' };
-            } catch (e) {
-              return { ok: false, status: '', note: e.message.split('\n')[0] };
-            } finally {
-              await ctx.close();
-            }
-          }
-
           (async () => {
             const b = await chromium.launch();
-            fs.mkdirSync('shots', { recursive: true });
-            const res = [];
-            for (const s of sites) {
-              const f = 'shots/' + s.n + '.png';
-              if (fs.existsSync(f)) fs.unlinkSync(f);
-              const run = () => (s.mode === 'popup' ? shootPopup(b, s) : shootNormal(b, s));
-              let r = await run();
-              let tries = 1;
-              if (!r.ok) {
-                await new Promise(x => setTimeout(x, 5000));
-                r = await run();
-                tries = 2;
-              }
-              const size = fs.existsSync(f) ? fs.statSync(f).size : 0;
-              let state = r.ok ? '正常' : '失敗';
-              if (r.ok && size < MIN_BYTES) state = '疑似空白';
-              res.push({ n: s.n, name: s.name, state: state, status: r.status, note: r.note || '', tries: tries, size: size });
-              console.log([s.n, s.name, state, r.status, r.note, 'tries=' + tries, 'size=' + size].join(' | '));
-            }
+            const ctx = await b.newContext({ viewport: { width: 1280, height: 800 }, locale: 'zh-TW' });
+            const p = await ctx.newPage();
+            await p.goto('https://accessibility.tcb-bank.com.tw/accessibility/home', { timeout: 30000, waitUntil: 'commit' });
+            await p.waitForTimeout(5000);
+            const buf = await p.screenshot();
             await b.close();
-
-            const total = res.length;
-            const bad = res.filter(x => x.state !== '正常');
-            const okCount = total - bad.length;
-            const now = new Date().toLocaleString('zh-TW', { timeZone: 'Asia/Taipei', hour12: false });
-            const title = (bad.length ? '網站連線檢核異常 ' + bad.length + ' 項' : '網站連線檢核正常') + '（正常 ' + okCount + '/' + total + '）';
-
-            // GitHub Summary
-            let md = '### ' + title + '\n\n| # | 名稱 | 結果 | HTTP | 備註 | 重試 | 截圖大小 |\n|---|---|---|---|---|---|---|\n';
-            for (const x of res) {
-              md += '| ' + [x.n, x.name, x.state, x.status, String(x.note).replace(/\|/g, '/'), x.tries > 1 ? '是' : '', x.size].join(' | ') + ' |\n';
-            }
-            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);
-
-            // Teams Adaptive Card
-            const facts = res.map(x => ({
-              title: x.n + ' ' + x.name,
-              value: x.state === '正常' ? '正常' : x.state + '：' + (x.note || '無訊息')
-            }));
-            const body = [
-              { type: 'TextBlock', text: title, weight: 'Bolder', size: 'Medium', color: bad.length ? 'Attention' : 'Good', wrap: true },
-              { type: 'TextBlock', text: '合庫外網網站連線檢核（GitHub Actions）。檢查時間：台北時間 ' + now, wrap: true, isSubtle: true, spacing: 'None' }
-            ];
-            if (bad.length) {
-              body.push({ type: 'TextBlock', text: '異常項目：' + bad.map(x => x.n + ' ' + x.name + '（' + x.state + '）').join('、'), wrap: true, color: 'Attention', weight: 'Bolder' });
-            }
-            body.push({ type: 'FactSet', facts: facts });
             const payload = {
-              type: 'message',
-              attachments: [{
-                contentType: 'application/vnd.microsoft.card.adaptive',
-                contentUrl: null,
-                content: {
-                  $schema: 'http://adaptivecards.io/schemas/adaptive-card.json',
-                  type: 'AdaptiveCard',
-                  version: '1.4',
-                  body: body,
-                  actions: [{ type: 'Action.OpenUrl', title: '開啟執行紀錄與截圖', url: process.env.RUN_URL }]
-                }
-              }]
+              title: '26 金融友善服務專區（圖片測試）',
+              contentType: 'image/png',
+              contentBytes: buf.toString('base64')
             };
-            const json = JSON.stringify(payload);
-            fs.writeFileSync('payload.json', json);
-            console.log('payload bytes = ' + Buffer.byteLength(json));
-            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, '\nTeams 卡片大小：' + Buffer.byteLength(json) + ' bytes\n');
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'failed=' + bad.length + '\n');
+            fs.writeFileSync('image-payload.json', JSON.stringify(payload));
+            console.log('png bytes = ' + buf.length + ', json bytes = ' + fs.statSync('image-payload.json').size);
           })();
           EOF
-          node shot.js
+          node one.js
 
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: screenshots
-          path: shots/
-
-      - name: Notify Teams
-        if: ${{ !cancelled() }}
+      - name: 送到 Teams（圖片專用 webhook）
         env:
-          WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
+          IMAGE_WEBHOOK_URL: ${{ secrets.TEAMS_IMAGE_WEBHOOK_URL }}
         run: |
-          if [ -z "$WEBHOOK_URL" ]; then
-            echo "::error::TEAMS_WEBHOOK_URL secret is not configured."
+          if [ -z "$IMAGE_WEBHOOK_URL" ]; then
+            echo "::error::TEAMS_IMAGE_WEBHOOK_URL secret is not configured."
             exit 1
-          fi
-          if [ ! -f payload.json ]; then
-            printf '{"type":"message","attachments":[{"contentType":"application/vnd.microsoft.card.adaptive","content":{"$schema":"http://adaptivecards.io/schemas/adaptive-card.json","type":"AdaptiveCard","version":"1.4","body":[{"type":"TextBlock","text":"網站連線檢核無法完成（腳本未產生結果）","weight":"Bolder","color":"Attention","wrap":true}],"actions":[{"type":"Action.OpenUrl","title":"開啟執行紀錄","url":"%s"}]}}]}' "$RUN_URL" > payload.json
           fi
           curl --silent --show-error --fail-with-body \
             --request POST \
             --header "Content-Type: application/json" \
-            --data @payload.json \
-            "$WEBHOOK_URL"
-
-      - name: 檢核結果（有異常就讓工作流程失敗，觸發 GitHub 失敗通知）
-        if: ${{ !cancelled() && steps.shot.outputs.failed != '0' }}
-        run: |
-          echo "有異常項目：${{ steps.shot.outputs.failed }}（空值表示截圖步驟本身出錯）"
-          exit 1
+            --data @image-payload.json \
+            --write-out "\nHTTP %{http_code}\n" \
+            "$IMAGE_WEBHOOK_URL"

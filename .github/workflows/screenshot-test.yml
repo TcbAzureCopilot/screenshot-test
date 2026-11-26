@@ -9,68 +9,48 @@ jobs:
         with: { node-version: 20 }
       - run: npm init -y && npm i playwright
       - run: npx playwright install --with-deps chromium
-      - name: curl 看原始回應
+      - name: curl 診斷
         run: |
-          UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36'
+          U='https://cobank.tcbbk.com.cn/TCB.CNNB.CORP.WEB/Home/Login'
           {
             echo '```'
-            echo "Runner 對外 IP: $(curl -s -m 10 https://api.ipify.org || echo 取得失敗)"
-            echo '--- curl 預設標頭 ---'
-            curl -sS -i -m 20 -A "$UA" 'https://ebankkh.tcb-bank.com.tw:446/TCB.PPNB.CORP.WEB/bank.jsp' | head -c 1200
-            echo
-            echo '--- curl 加 zh-TW 與 Referer ---'
-            curl -sS -i -m 20 -A "$UA" -H 'Accept-Language: zh-TW,zh;q=0.9' -e 'https://www.tcb-bank.com.tw/about-tcb/info/locations/oversea/phnom-penh/tw' 'https://ebankkh.tcb-bank.com.tw:446/TCB.PPNB.CORP.WEB/bank.jsp' | head -c 1200
-            echo
+            echo '--- curl 預設 ---'
+            curl -sS -o /dev/null -m 60 -w 'HTTP %{http_code} 連線%{time_connect}s TLS%{time_appconnect}s 總%{time_total}s\n' "$U" 2>&1 || true
+            echo '--- curl 允許舊版重新協商（僅診斷） ---'
+            curl -sS -o /dev/null -m 60 --ssl-allow-unsafe-legacy-renegotiation -w 'HTTP %{http_code} 連線%{time_connect}s TLS%{time_appconnect}s 總%{time_total}s\n' "$U" 2>&1 || true
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Diagnose 08
+      - name: Playwright 測 10
         run: |
           cat > shot.js <<'EOF'
           const { chromium } = require('playwright');
           const fs = require('fs');
           const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
-          const URL08 = 'https://ebankkh.tcb-bank.com.tw:446/TCB.PPNB.CORP.WEB/bank.jsp';
-          const BRANCH = 'https://www.tcb-bank.com.tw/about-tcb/info/locations/oversea/phnom-penh/tw';
+          const URL10 = 'https://cobank.tcbbk.com.cn/TCB.CNNB.CORP.WEB/Home/Login';
           const out = [];
           const say = s => { console.log(s); out.push(s); };
-
-          async function run(b, tag, opts, pre, referer) {
-            const ctx = await b.newContext(Object.assign({ viewport: { width: 1280, height: 800 }, userAgent: UA, ignoreHTTPSErrors: true }, opts));
-            const p = await ctx.newPage();
-            const chain = [];
-            p.on('response', r => { if (r.request().resourceType() === 'document') chain.push(r.status() + ' ' + r.url().slice(0, 110)); });
-            try {
-              if (pre) {
-                await p.goto(pre, { timeout: 20000, waitUntil: 'domcontentloaded' });
-                await p.waitForTimeout(3000);
-                say('[' + tag + '] 先開: ' + p.url());
-              }
-              const gopts = { timeout: 20000, waitUntil: 'commit' };
-              if (referer) gopts.referer = referer;
-              const r = await p.goto(URL08, gopts);
-              const h = r ? await r.allHeaders() : {};
-              const body = r ? (await r.text().catch(() => '')).replace(/\s+/g, ' ').slice(0, 200) : '';
-              say('[' + tag + '] HTTP ' + (r ? r.status() : '') + ' server=' + (h['server'] || '-') + ' type=' + (h['content-type'] || '-'));
-              say('[' + tag + '] 回應前200字: ' + body);
-              await p.waitForLoadState('load', { timeout: 15000 }).catch(() => say('[' + tag + '] 載入逾時'));
-              await p.waitForTimeout(3000);
-              await p.screenshot({ path: 'shots/08_' + tag + '.png' });
-              say('[' + tag + '] 最終 url=' + p.url());
-              say('[' + tag + '] 導向鏈: ' + chain.join(' -> '));
-            } catch (e) {
-              say('[' + tag + '] 失敗: ' + e.message.split('\n')[0]);
-            }
-            await ctx.close();
-          }
-
           (async () => {
             const b = await chromium.launch();
             fs.mkdirSync('shots', { recursive: true });
-            const tw = { locale: 'zh-TW', timezoneId: 'Asia/Taipei', extraHTTPHeaders: { 'Accept-Language': 'zh-TW,zh;q=0.9' } };
-            await run(b, 'V1_對照', {}, null, null);
-            await run(b, 'V2_zhTW', tw, null, null);
-            await run(b, 'V3_zhTW加Referer', tw, null, BRANCH);
-            await run(b, 'V4_先開分行頁', tw, BRANCH, null);
+            const ctx = await b.newContext({ viewport: { width: 1280, height: 800 }, userAgent: UA, ignoreHTTPSErrors: true, locale: 'zh-TW', timezoneId: 'Asia/Taipei', extraHTTPHeaders: { 'Accept-Language': 'zh-TW,zh;q=0.9' } });
+            const p = await ctx.newPage();
+            p.on('requestfailed', r => say('requestfailed: ' + r.url().slice(0, 130) + ' ' + (r.failure() ? r.failure().errorText : '')));
+            p.on('response', r => { if (r.status() >= 400) say('HTTP ' + r.status() + ': ' + r.url().slice(0, 130)); });
+            const t0 = Date.now();
+            try {
+              const r = await p.goto(URL10, { timeout: 60000, waitUntil: 'commit' });
+              say('首次回應 HTTP ' + (r ? r.status() : '') + '，耗時 ' + ((Date.now() - t0) / 1000).toFixed(1) + ' 秒');
+              let t = 0;
+              for (const w of [5000, 10000, 15000, 30000]) {
+                await p.waitForTimeout(w);
+                t += w / 1000;
+                await p.screenshot({ path: 'shots/10_' + String(t).padStart(2, '0') + 's.png' });
+                const txt = await p.evaluate(() => document.body ? document.body.innerText.trim().replace(/\s+/g, ' ').slice(0, 100) : '(no body)').catch(() => '(evaluate失敗)');
+                say(t + 's url=' + p.url() + ' 文字="' + txt + '"');
+              }
+            } catch (e) {
+              say('10 失敗（' + ((Date.now() - t0) / 1000).toFixed(1) + ' 秒）: ' + e.message.split('\n')[0]);
+            }
             await b.close();
             fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, '```\n' + out.join('\n') + '\n```\n');
           })();

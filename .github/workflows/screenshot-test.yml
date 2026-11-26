@@ -4,10 +4,16 @@ on:
   # 需要排程時，取消下面三行的註解。UTC 00:00 = 台灣 08:00，週一到週五
   # schedule:
   #   - cron: '0 0 * * 1-5'
+
+permissions:
+  contents: read
+
 jobs:
   shot:
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    env:
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - uses: actions/setup-node@v4
         with: { node-version: 20 }
@@ -75,9 +81,9 @@ jobs:
               await p.waitForTimeout((s.wait || 3) * 1000);
               await p.screenshot({ path: 'shots/' + s.n + '.png' });
               const ok = !(status && status >= 400);
-              return { ok, status, note: ok ? note : 'HTTP ' + status, finalUrl: p.url() };
+              return { ok: ok, status: status, note: ok ? note : 'HTTP ' + status };
             } catch (e) {
-              return { ok: false, status, note: e.message.split('\n')[0], finalUrl: '' };
+              return { ok: false, status: status, note: e.message.split('\n')[0] };
             } finally {
               await ctx.close();
             }
@@ -91,22 +97,21 @@ jobs:
               await page.waitForLoadState('load', { timeout: 15000 }).catch(() => {});
               await page.waitForTimeout(3000);
               const link = page.locator('a[onclick*="TCB.TWNB.CORP.WEB"]').first();
-              const [popup] = await Promise.all([
+              const results = await Promise.all([
                 ctx.waitForEvent('page', { timeout: 10000 }),
                 link.evaluate(el => el.click())
               ]);
+              const popup = results[0];
               await popup.setViewportSize({ width: 1024, height: 768 });
               await popup.waitForTimeout((s.wait || 30) * 1000);
               await popup.screenshot({ path: 'shots/' + s.n + '.png' });
-              return { ok: true, status: '', note: '新視窗', finalUrl: popup.url() };
+              return { ok: true, status: '', note: '新視窗' };
             } catch (e) {
-              return { ok: false, status: '', note: e.message.split('\n')[0], finalUrl: '' };
+              return { ok: false, status: '', note: e.message.split('\n')[0] };
             } finally {
               await ctx.close();
             }
           }
-
-          const esc = t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
           (async () => {
             const b = await chromium.launch();
@@ -126,7 +131,7 @@ jobs:
               const size = fs.existsSync(f) ? fs.statSync(f).size : 0;
               let state = r.ok ? '正常' : '失敗';
               if (r.ok && size < MIN_BYTES) state = '疑似空白';
-              res.push({ n: s.n, name: s.name, state, status: r.status, note: r.note, tries, size, url: s.url });
+              res.push({ n: s.n, name: s.name, state: state, status: r.status, note: r.note || '', tries: tries, size: size });
               console.log([s.n, s.name, state, r.status, r.note, 'tries=' + tries, 'size=' + size].join(' | '));
             }
             await b.close();
@@ -135,40 +140,50 @@ jobs:
             const bad = res.filter(x => x.state !== '正常');
             const okCount = total - bad.length;
             const now = new Date().toLocaleString('zh-TW', { timeZone: 'Asia/Taipei', hour12: false });
-            const subject = (bad.length ? '【異常 ' + bad.length + '】' : '') + '網站截圖檢核 ' + now + ' 正常 ' + okCount + '/' + total;
-
-            // Teams 信件內文（HTML）
-            let html = '<p><b>' + esc(subject) + '</b></p>';
-            if (bad.length) {
-              html += '<p style="color:#c00"><b>異常項目：</b>' + bad.map(x => esc(x.n + ' ' + x.name + '（' + x.state + '）')).join('、') + '</p>';
-            }
-            html += '<table border="1" cellpadding="4" cellspacing="0" style="border-collapse:collapse;font-size:13px">';
-            html += '<tr><th>#</th><th>名稱</th><th>結果</th><th>HTTP</th><th>備註</th><th>重試</th></tr>';
-            for (const x of res) {
-              const c = x.state === '正常' ? '' : ' style="background:#fdd"';
-              html += '<tr' + c + '><td>' + x.n + '</td><td>' + esc(x.name) + '</td><td>' + x.state + '</td><td>' + x.status + '</td><td>' + esc(x.note || '') + '</td><td>' + (x.tries > 1 ? '是' : '') + '</td></tr>';
-            }
-            html += '</table><p>附件檔名為編號，例如 06.png 對應上表 06。</p>';
-            fs.writeFileSync('report.html', '<html><body>' + html + '</body></html>');
+            const title = (bad.length ? '網站連線檢核異常 ' + bad.length + ' 項' : '網站連線檢核正常') + '（正常 ' + okCount + '/' + total + '）';
 
             // GitHub Summary
-            let md = '### ' + subject + '\n\n| # | 名稱 | 結果 | HTTP | 備註 | 重試 | 檔案大小 |\n|---|---|---|---|---|---|---|\n';
+            let md = '### ' + title + '\n\n| # | 名稱 | 結果 | HTTP | 備註 | 重試 | 截圖大小 |\n|---|---|---|---|---|---|---|\n';
             for (const x of res) {
-              md += '| ' + [x.n, x.name, x.state, x.status, String(x.note || '').replace(/\|/g, '/'), x.tries > 1 ? '是' : '', x.size].join(' | ') + ' |\n';
+              md += '| ' + [x.n, x.name, x.state, x.status, String(x.note).replace(/\|/g, '/'), x.tries > 1 ? '是' : '', x.size].join(' | ') + ' |\n';
             }
             fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);
 
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'failed=' + bad.length + '\nsubject=' + subject + '\n');
+            // Teams Adaptive Card
+            const facts = res.map(x => ({
+              title: x.n + ' ' + x.name,
+              value: x.state === '正常' ? '正常' : x.state + '：' + (x.note || '無訊息')
+            }));
+            const body = [
+              { type: 'TextBlock', text: title, weight: 'Bolder', size: 'Medium', color: bad.length ? 'Attention' : 'Good', wrap: true },
+              { type: 'TextBlock', text: '合庫外網網站連線檢核（GitHub Actions）。檢查時間：台北時間 ' + now, wrap: true, isSubtle: true, spacing: 'None' }
+            ];
+            if (bad.length) {
+              body.push({ type: 'TextBlock', text: '異常項目：' + bad.map(x => x.n + ' ' + x.name + '（' + x.state + '）').join('、'), wrap: true, color: 'Attention', weight: 'Bolder' });
+            }
+            body.push({ type: 'FactSet', facts: facts });
+            const payload = {
+              type: 'message',
+              attachments: [{
+                contentType: 'application/vnd.microsoft.card.adaptive',
+                contentUrl: null,
+                content: {
+                  $schema: 'http://adaptivecards.io/schemas/adaptive-card.json',
+                  type: 'AdaptiveCard',
+                  version: '1.4',
+                  body: body,
+                  actions: [{ type: 'Action.OpenUrl', title: '開啟執行紀錄與截圖', url: process.env.RUN_URL }]
+                }
+              }]
+            };
+            const json = JSON.stringify(payload);
+            fs.writeFileSync('payload.json', json);
+            console.log('payload bytes = ' + Buffer.byteLength(json));
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, '\nTeams 卡片大小：' + Buffer.byteLength(json) + ' bytes\n');
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, 'failed=' + bad.length + '\n');
           })();
           EOF
           node shot.js
-
-      - name: 分成兩封（頻道信件附件上限 20 個）
-        if: ${{ !cancelled() }}
-        run: |
-          mkdir -p mail/a mail/b
-          ls shots/*.png 2>/dev/null | sort | head -n 14 | xargs -r -I{} cp {} mail/a/
-          ls shots/*.png 2>/dev/null | sort | tail -n +15 | xargs -r -I{} cp {} mail/b/
 
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
@@ -176,39 +191,26 @@ jobs:
           name: screenshots
           path: shots/
 
-      - name: 寄到 Teams 頻道（1/2）
+      - name: Notify Teams
         if: ${{ !cancelled() }}
-        uses: dawidd6/action-send-mail@v4
-        with:
-          server_address: ${{ secrets.MAIL_SERVER }}
-          server_port: ${{ secrets.MAIL_PORT }}
-          username: ${{ secrets.MAIL_USER }}      # 內部 SMTP 免驗證時，刪除 username 與 password 兩行
-          password: ${{ secrets.MAIL_PASS }}
-          from: ${{ secrets.MAIL_FROM }}
-          to: ${{ secrets.TEAMS_CHANNEL_EMAIL }}
-          subject: ${{ steps.shot.outputs.subject }} (1/2)
-          html_body: file://report.html
-          attachments: mail/a/*.png
-
-      - name: 寄到 Teams 頻道（2/2）
-        if: ${{ !cancelled() && hashFiles('mail/b/*.png') != '' }}
-        uses: dawidd6/action-send-mail@v4
-        with:
-          server_address: ${{ secrets.MAIL_SERVER }}
-          server_port: ${{ secrets.MAIL_PORT }}
-          username: ${{ secrets.MAIL_USER }}
-          password: ${{ secrets.MAIL_PASS }}
-          from: ${{ secrets.MAIL_FROM }}
-          to: ${{ secrets.TEAMS_CHANNEL_EMAIL }}
-          subject: ${{ steps.shot.outputs.subject }} (2/2)
-          body: 接續上一封，附件為其餘截圖，編號對應上一封的結果表。
-          attachments: mail/b/*.png
-
-      - name: 檢核結果（有異常就讓工作流程失敗，觸發 GitHub 失敗通知）
-        if: ${{ !cancelled() }}
+        env:
+          WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
         run: |
-          F="${{ steps.shot.outputs.failed }}"
-          if [ "$F" != "0" ]; then
-            echo "有異常項目：$F（空值表示截圖步驟本身出錯）"
+          if [ -z "$WEBHOOK_URL" ]; then
+            echo "::error::TEAMS_WEBHOOK_URL secret is not configured."
             exit 1
           fi
+          if [ ! -f payload.json ]; then
+            printf '{"type":"message","attachments":[{"contentType":"application/vnd.microsoft.card.adaptive","content":{"$schema":"http://adaptivecards.io/schemas/adaptive-card.json","type":"AdaptiveCard","version":"1.4","body":[{"type":"TextBlock","text":"網站連線檢核無法完成（腳本未產生結果）","weight":"Bolder","color":"Attention","wrap":true}],"actions":[{"type":"Action.OpenUrl","title":"開啟執行紀錄","url":"%s"}]}}]}' "$RUN_URL" > payload.json
+          fi
+          curl --silent --show-error --fail-with-body \
+            --request POST \
+            --header "Content-Type: application/json" \
+            --data @payload.json \
+            "$WEBHOOK_URL"
+
+      - name: 檢核結果（有異常就讓工作流程失敗，觸發 GitHub 失敗通知）
+        if: ${{ !cancelled() && steps.shot.outputs.failed != '0' }}
+        run: |
+          echo "有異常項目：${{ steps.shot.outputs.failed }}（空值表示截圖步驟本身出錯）"
+          exit 1

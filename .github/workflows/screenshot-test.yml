@@ -1,0 +1,28 @@
+name: screenshot-test
+on: workflow_dispatch
+jobs:
+  shot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - run: npm init -y && npm i playwright
+      - run: npx playwright install --with-deps chromium
+      - name: Take screenshot
+        run: |
+          cat > shot.js <<'EOF'
+          const { chromium } = require('playwright');
+          (async () => {
+            const b = await chromium.launch();
+            const p = await b.newPage({ viewport: { width: 1280, height: 800 } });
+            await p.goto('https://www.example.com');
+            await p.screenshot({ path: 'shot.png', fullPage: true });
+            await b.close();
+          })();
+          EOF
+          node shot.js
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: screenshot
+          path: shot.png

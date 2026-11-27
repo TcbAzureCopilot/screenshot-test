@@ -1,4 +1,4 @@
-name: diagnose-16
+name: diagnose-16b
 on: workflow_dispatch
 
 permissions:
@@ -9,92 +9,116 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: A 網路層：16 與對照站各測 8 輪
+      - name: A 取得 16 的所有 IP，並逐一測試每個 IP
         run: |
-          cat > rounds.sh <<'EOF'
+          cat > ips.sh <<'EOF'
           #!/bin/bash
-          UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36'
+          H="${TARGET_HOST:-otn.tcb-bank.com.tw}"
           SCHEME="${SCHEME:-https}"
-          TARGET="${TARGET:-otn.tcb-bank.com.tw}"
-          CONTROL="${CONTROL:-www.tcb-bank.com.tw}"
-          ROUNDS="${ROUNDS:-8}"
-          GAP="${GAP:-5}"
+          PORT="${PORT:-443}"
+          PATHP="${TARGET_PATH:-/ACweb/}"
+          SEEDS="${SEEDS:-60.244.119.162 61.219.233.162 210.202.44.232}"
+          LOOKUPS="${LOOKUPS:-20}"
+          GAP="${GAP:-3}"
+          TRIES="${TRIES:-5}"
+          UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36'
+
           echo "Runner 對外 IP: $(curl -s -m 10 https://api.ipify.org || echo 取得失敗)"
           echo
-          echo "| 輪 | 主機 | 解析IP | curl代碼 | HTTP | 連線秒 | TLS秒 | 首位元組秒 | 總秒 | 錯誤 |"
-          echo "|---|---|---|---|---|---|---|---|---|---|"
-          for i in $(seq 1 "$ROUNDS"); do
-            for h in "$TARGET" "$CONTROL"; do
-              hostonly="${h%%:*}"
-              ip=$(getent ahostsv4 "$hostonly" | awk 'NR==1{print $1}')
-              [ -z "$ip" ] && ip="DNS查不到"
-              path="/"
-              [ "$h" = "$TARGET" ] && path="${TARGET_PATH:-/ACweb/}"
-              out=$(curl -sS -o /dev/null -m 40 --connect-timeout 30 -A "$UA" \
-                -w '%{http_code}|%{time_connect}|%{time_appconnect}|%{time_starttransfer}|%{time_total}' \
-                "$SCHEME://$h$path" 2>err.txt)
-              rc=$?
-              err=$(tr '\n' ' ' < err.txt | sed 's/|/\//g')
-              IFS='|' read -r code tc ta tt tot <<< "$out"
-              echo "| $i | $h | $ip | $rc | $code | $tc | $ta | $tt | $tot | $err |"
-            done
+          echo "DNS 取樣：$H，共 $LOOKUPS 次，每次間隔 $GAP 秒"
+          : > seen.txt
+          for i in $(seq 1 "$LOOKUPS"); do
+            ips=$(getent ahostsv4 "$H" | awk '{print $1}' | sort -u | tr '\n' ' ')
+            echo "第 $i 次：$ips"
+            for ip in $ips; do echo "$ip" >> seen.txt; done
             sleep "$GAP"
           done
+          echo
+          echo "各 IP 出現次數（含 getent 沒有的種子 IP 另列）："
+          sort seen.txt | uniq -c | sort -rn
+          echo
+          for s in $SEEDS; do echo "$s" >> seen.txt; done
+          sort -u seen.txt > ips.txt
+          echo "接下來逐一測試的 IP：$(tr '\n' ' ' < ips.txt)"
+          echo
+          echo "| IP | 次 | curl代碼 | HTTP | 連線秒 | TLS秒 | 總秒 | 錯誤 |"
+          echo "|---|---|---|---|---|---|---|---|"
+          : > tally.txt
+          while read -r ip; do
+            ok=0
+            for t in $(seq 1 "$TRIES"); do
+              out=$(curl -sS -o /dev/null -m 20 --connect-timeout 10 -A "$UA" \
+                --resolve "$H:$PORT:$ip" \
+                -w '%{http_code}|%{time_connect}|%{time_appconnect}|%{time_total}' \
+                "$SCHEME://$H:$PORT$PATHP" 2>err.txt)
+              rc=$?
+              err=$(tr '\n' ' ' < err.txt | sed 's/|/\//g')
+              IFS='|' read -r code tc ta tot <<< "$out"
+              [ "$rc" = "0" ] && [ "${code:0:1}" = "2" -o "${code:0:1}" = "3" ] && ok=$((ok+1))
+              echo "| $ip | $t | $rc | $code | $tc | $ta | $tot | $err |"
+              sleep 1
+            done
+            echo "$ip 成功 $ok/$TRIES" >> tally.txt
+          done < ips.txt
+          echo
+          echo "各 IP 成功次數："
+          cat tally.txt
           EOF
-          bash rounds.sh | tee -a "$GITHUB_STEP_SUMMARY"
+          bash ips.sh | tee -a "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/setup-node@v4
         with: { node-version: 20 }
       - run: npm init -y && npm i playwright
       - run: npx playwright install --with-deps chromium
 
-      - name: B 瀏覽器層：16 連測 5 次並記錄各階段耗時
+      - name: B 瀏覽器：指定 IP 與不指定各測 3 次
         run: |
           cat > br.js <<'EOF'
           const { chromium } = require('playwright');
           const fs = require('fs');
           const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
-          const URL16 = 'https://otn.tcb-bank.com.tw/ACweb/';
+          const HOST = process.env.TARGET_HOST || 'otn.tcb-bank.com.tw';
+          const URL16 = (process.env.SCHEME || 'https') + '://' + HOST + (process.env.TARGET_PATH || '/ACweb/');
+          const TRIES = parseInt(process.env.TRIES || '3', 10);
+          const ips = fs.readFileSync('ips.txt', 'utf8').split('\n').map(s => s.trim()).filter(Boolean);
+          const modes = [{ label: '不指定IP', ip: null }].concat(ips.map(ip => ({ label: ip, ip: ip })));
+
           (async () => {
-            const b = await chromium.launch();
-            fs.mkdirSync('shots', { recursive: true });
-            const rows = ['| 次 | 結果 | HTTP | 送出到回應(秒) | 到載入完成(秒) | 截圖大小 | 最終網址或錯誤 |', '|---|---|---|---|---|---|---|'];
-            for (let i = 1; i <= 5; i++) {
-              const ctx = await b.newContext({ viewport: { width: 1280, height: 800 }, userAgent: UA, ignoreHTTPSErrors: true });
-              const p = await ctx.newPage();
-              const t0 = Date.now();
-              let result = '', status = '', t1 = '', t2 = '', size = 0, info = '';
-              try {
-                const r = await p.goto(URL16, { timeout: 60000, waitUntil: 'commit' });
-                t1 = ((Date.now() - t0) / 1000).toFixed(1);
-                status = r ? r.status() : '';
-                await p.waitForLoadState('load', { timeout: 30000 }).catch(() => {});
-                t2 = ((Date.now() - t0) / 1000).toFixed(1);
-                await p.waitForTimeout(3000);
-                const f = 'shots/16_try' + i + '.png';
-                await p.screenshot({ path: f });
-                size = fs.statSync(f).size;
-                result = '已截圖';
-                info = p.url();
-              } catch (e) {
-                result = '失敗';
-                t1 = t1 || ((Date.now() - t0) / 1000).toFixed(1);
-                info = e.message.split('\n')[0];
+            const rows = ['| 模式 | 次 | 結果 | HTTP | 送出到回應(秒) | 截圖大小 | 錯誤 |', '|---|---|---|---|---|---|---|'];
+            const tally = [];
+            for (const m of modes) {
+              let ok = 0;
+              for (let i = 1; i <= TRIES; i++) {
+                const args = m.ip ? ['--host-resolver-rules=MAP ' + HOST + ' ' + m.ip] : [];
+                const b = await chromium.launch({ args: args });
+                const ctx = await b.newContext({ viewport: { width: 1280, height: 800 }, userAgent: UA, ignoreHTTPSErrors: true });
+                const p = await ctx.newPage();
+                const t0 = Date.now();
+                let result = '', status = '', t1 = '', size = 0, err = '';
+                try {
+                  const r = await p.goto(URL16, { timeout: 15000, waitUntil: 'commit' });
+                  t1 = ((Date.now() - t0) / 1000).toFixed(1);
+                  status = r ? r.status() : '';
+                  await p.waitForLoadState('load', { timeout: 15000 }).catch(() => {});
+                  await p.waitForTimeout(2000);
+                  size = (await p.screenshot()).length;
+                  result = '成功';
+                  ok++;
+                } catch (e) {
+                  t1 = t1 || ((Date.now() - t0) / 1000).toFixed(1);
+                  result = '失敗';
+                  err = e.message.split('\n')[0].replace(/\|/g, '/');
+                }
+                const line = '| ' + [m.label, i, result, status, t1, size, err].join(' | ') + ' |';
+                rows.push(line);
+                console.log(line);
+                await b.close();
               }
-              const line = '| ' + [i, result, status, t1, t2, size, String(info).replace(/\|/g, '/')].join(' | ') + ' |';
-              rows.push(line);
-              console.log(line);
-              await ctx.close();
-              await new Promise(r => setTimeout(r, 5000));
+              tally.push(m.label + ' 成功 ' + ok + '/' + TRIES);
             }
-            await b.close();
-            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, '\n' + rows.join('\n') + '\n');
+            const out = rows.join('\n') + '\n\n各模式成功次數：\n' + tally.join('\n') + '\n';
+            console.log(out);
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, '\n' + out);
           })();
           EOF
           node br.js
-
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: shots-16
-          path: shots/

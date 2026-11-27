@@ -1,274 +1,127 @@
-name: screenshot-all-teams
+name: test-webhooks
 on:
   workflow_dispatch:
-  # 需要排程時，取消下面三行的註解。UTC 00:00 = 台灣 08:00，週一到週五
-  # schedule:
-  #   - cron: '0 0 * * 1-5'
+    inputs:
+      which:
+        description: '要測哪一個（image=圖片網址，card=卡片網址）'
+        type: choice
+        options:
+          - image
+          - card
+        default: image
 
 permissions:
   contents: read
 
 jobs:
-  shot:
+  test:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    timeout-minutes: 5
     steps:
       - uses: actions/setup-node@v4
         with: { node-version: 20 }
-      - run: npm init -y && npm i playwright
-      - run: npx playwright install --with-deps chromium
 
-      - name: 1 截圖與檢核
-        run: |
-          cat > shot.js <<'EOF'
-          const { chromium } = require('playwright');
-          const fs = require('fs');
-          const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
-          const MIN_BYTES = 10 * 1024; // 小於此大小視為疑似空白，可自行調整
-
-          const sites = [
-            { n: '01', name: '銀行官網', url: 'https://www.tcb-bank.com.tw/' },
-            { n: '02', name: '合庫金控官網', url: 'https://www.tcfhc.com.tw/' },
-            { n: '03', name: '個人網路銀行', url: 'https://cobank.tcb-bank.com.tw/TCB.TWNB.IDV.WEB/' },
-            { n: '04', name: '網路銀行', url: 'https://cobank.tcb-bank.com.tw' },
-            { n: '05', name: '個人網銀-信用卡金融卡專區', url: 'https://cobank.tcb-bank.com.tw/TCB.TWNB.IDV.NEW.WEB/General/cCardLogin' },
-            { n: '06', name: '企業網路銀行', url: 'https://cobank.tcb-bank.com.tw', mode: 'popup', wait: 30 },
-            { n: '07', name: '合庫銀行eATM', url: 'https://eatm.tcb-bank.com.tw' },
-            { n: '08', name: '金邊分行網銀', url: 'https://ebankkh.tcb-bank.com.tw:446/TCB.PPNB.CORP.WEB/bank.jsp', tw: true },
-            { n: '09', name: '香港網銀入口', url: 'https://ebank.tcb-bank.com.hk/TCB.HKNB.CORP.WEB/bank.jsp' },
-            { n: '10', name: '大陸網銀', url: 'https://cobank.tcbbk.com.cn/TCB.CNNB.CORP.WEB/Home/Login', tw: true, wait: 15, timeout: 60000 },
-            { n: '11', name: '合作金庫全球金融網', url: 'https://feoi.tcb-bank.com.tw' },
-            { n: '12', name: '智能客服', url: 'https://robot.tcb-bank.com.tw/Webhook/', wait: 15 },
-            { n: '13', name: '媒體檔案傳輸系統', url: 'https://webftp.tcb-bank.com.tw/FileTrans/viewLoginDmz.action' },
-            { n: '14', name: '學費代收系統', url: 'https://ars.tcb-bank.com.tw/' },
-            { n: '16', name: '線上取號', url: 'https://otn.tcb-bank.com.tw/ACweb/' },
-            { n: '17', name: '數位學習', url: 'https://tcb-elearning.tcb-bank.com.tw/RWD/LoginPage.aspx' },
-            { n: '18', name: '金庫幣', url: 'https://mpp.tcb-bank.com.tw/', wait: 15 },
-            { n: '19', name: 'Mpos', url: 'https://mpos.tcb-bank.com.tw/erc/Login/Login.aspx' },
-            { n: '20', name: 'EPGW', url: 'https://epgw.tcb-bank.com.tw/epgw-madm/' },
-            { n: '21', name: '信託服務網', url: 'https://trusts.tcb-bank.com.tw/eTrust/' },
-            { n: '22', name: '智能理財', url: 'https://irobo.tcb-bank.com.tw/irobo' },
-            { n: '23', name: '財管系統滿意度調查', url: 'https://wms.tcb-bank.com.tw/' },
-            { n: '24', name: 'e帳單代收系統', url: 'https://ebilling.tcb-bank.com.tw' },
-            { n: '25', name: '供應商查詢系統', url: 'https://mbbank.tcb-bank.com.tw/QSMS/' },
-            { n: '26', name: '金融友善服務專區', url: 'https://accessibility.tcb-bank.com.tw/accessibility/home', tw: true, wait: 5 },
-            { n: '27', name: '票券保管銀行', url: 'https://ebills.tcb-bank.com.tw' },
-            { n: '28', name: '新一代信貸系統', url: 'https://cobank.tcb-bank.com.tw/TCB.LOAN.SERVICE/PersonalLoan/Index', wait: 10 },
-            { n: '30', name: '客戶臨櫃滿意度問卷', url: 'https://css.tcb-bank.com.tw/' }
-          ];
-
-          function newCtx(b, s) {
-            const o = { viewport: { width: 1280, height: 800 }, userAgent: UA, ignoreHTTPSErrors: true };
-            if (s.tw) {
-              o.locale = 'zh-TW';
-              o.timezoneId = 'Asia/Taipei';
-              o.extraHTTPHeaders = { 'Accept-Language': 'zh-TW,zh;q=0.9' };
-            }
-            return b.newContext(o);
-          }
-
-          async function shootNormal(b, s) {
-            const ctx = await newCtx(b, s);
-            const p = await ctx.newPage();
-            let status = '', note = '';
-            try {
-              const r = await p.goto(s.url, { timeout: s.timeout || 30000, waitUntil: 'commit' });
-              status = r ? r.status() : '';
-              await p.waitForLoadState('load', { timeout: 15000 }).catch(() => { note = '載入逾時(仍截圖)'; });
-              await p.waitForTimeout((s.wait || 3) * 1000);
-              await p.screenshot({ path: 'shots/' + s.n + '.png' });
-              const ok = !(status && status >= 400);
-              return { ok: ok, status: status, note: ok ? note : 'HTTP ' + status };
-            } catch (e) {
-              return { ok: false, status: status, note: e.message.split('\n')[0] };
-            } finally {
-              await ctx.close();
-            }
-          }
-
-          async function shootPopup(b, s) {
-            const ctx = await newCtx(b, s);
-            const page = await ctx.newPage();
-            try {
-              await page.goto(s.url, { timeout: 30000, waitUntil: 'commit' });
-              await page.waitForLoadState('load', { timeout: 15000 }).catch(() => {});
-              await page.waitForTimeout(3000);
-              const link = page.locator('a[onclick*="TCB.TWNB.CORP.WEB"]').first();
-              const results = await Promise.all([
-                ctx.waitForEvent('page', { timeout: 10000 }),
-                link.evaluate(el => el.click())
-              ]);
-              const popup = results[0];
-              await popup.setViewportSize({ width: 1024, height: 768 });
-              await popup.waitForTimeout((s.wait || 30) * 1000);
-              await popup.screenshot({ path: 'shots/' + s.n + '.png' });
-              return { ok: true, status: '', note: '新視窗' };
-            } catch (e) {
-              return { ok: false, status: '', note: e.message.split('\n')[0] };
-            } finally {
-              await ctx.close();
-            }
-          }
-
-          (async () => {
-            const b = await chromium.launch();
-            fs.mkdirSync('shots', { recursive: true });
-            const res = [];
-            for (const s of sites) {
-              const f = 'shots/' + s.n + '.png';
-              if (fs.existsSync(f)) fs.unlinkSync(f);
-              const run = () => (s.mode === 'popup' ? shootPopup(b, s) : shootNormal(b, s));
-              let r = await run();
-              let tries = 1;
-              if (!r.ok) {
-                await new Promise(x => setTimeout(x, 5000));
-                r = await run();
-                tries = 2;
-              }
-              const size = fs.existsSync(f) ? fs.statSync(f).size : 0;
-              let state = r.ok ? '正常' : '失敗';
-              if (r.ok && size < MIN_BYTES) state = '疑似空白';
-              res.push({ n: s.n, name: s.name, state: state, status: r.status, note: r.note || '', tries: tries, size: size });
-              console.log([s.n, s.name, state, r.status, r.note, 'tries=' + tries, 'size=' + size].join(' | '));
-            }
-            await b.close();
-            fs.writeFileSync('results.json', JSON.stringify(res));
-          })();
-          EOF
-          node shot.js
-
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: screenshots
-          path: shots/
-
-      - name: 2 每張圖一則貼到頻道
-        if: ${{ !cancelled() }}
+      - name: 測試 ${{ inputs.which }} 網址（只送 1 筆，不連銀行網站）
         env:
-          IMAGE_WEBHOOK_URL: ${{ secrets.TEAMS_IMAGE_WEBHOOK_URL }}
-        run: |
-          cat > post.js <<'EOF'
-          const fs = require('fs');
-          const url = process.env.IMAGE_WEBHOOK_URL;
-          const sleep = ms => new Promise(r => setTimeout(r, ms));
-          const stamp = new Date().toLocaleString('zh-TW', { timeZone: 'Asia/Taipei', hour12: false });
-
-          async function send(payload) {
-            const r = await fetch(url, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(payload),
-              signal: AbortSignal.timeout(90000)
-            });
-            return r.status;
-          }
-
-          (async () => {
-            const res = JSON.parse(fs.readFileSync('results.json', 'utf8'));
-            for (const x of res) {
-              const f = 'shots/' + x.n + '.png';
-              if (!fs.existsSync(f)) { x.post = '無截圖'; continue; }
-              if (!url) { x.post = '未設定TEAMS_IMAGE_WEBHOOK_URL'; continue; }
-              const b64 = fs.readFileSync(f).toString('base64');
-              const payload = {
-                title: x.n + ' ' + x.name + '（' + x.state + '）' + stamp,
-                contentType: 'image/png',
-                contentBytes: b64
-              };
-              let st = '';
-              for (let i = 0; i < 2; i++) {
-                try { st = await send(payload); } catch (e) { st = 'ERR ' + String(e.message).slice(0, 60); }
-                if (typeof st === 'number' && st >= 200 && st < 300) break;
-                await sleep(5000);
-              }
-              const ok = typeof st === 'number' && st >= 200 && st < 300;
-              x.post = ok ? '已送出' : '失敗 ' + st;
-              console.log(x.n, x.post, 'base64 bytes=' + b64.length);
-              await sleep(3000);
-            }
-            fs.writeFileSync('results.json', JSON.stringify(res));
-          })();
-          EOF
-          node post.js
-
-      - name: 3 產生摘要與 Teams 卡片
-        id: card
-        if: ${{ !cancelled() }}
-        run: |
-          cat > card.js <<'EOF'
-          const fs = require('fs');
-          const res = JSON.parse(fs.readFileSync('results.json', 'utf8'));
-          const bad = res.filter(x => x.state !== '正常' || x.post !== '已送出');
-          const total = res.length;
-          const now = new Date().toLocaleString('zh-TW', { timeZone: 'Asia/Taipei', hour12: false });
-          const title = (bad.length ? '網站連線檢核異常 ' + bad.length + ' 項' : '網站連線檢核正常') + '（正常 ' + (total - bad.length) + '/' + total + '）';
-
-          function desc(x) {
-            if (x.state === '正常' && x.post === '已送出') return '正常';
-            const parts = [];
-            if (x.state !== '正常') parts.push(x.state + '：' + (x.note || '無訊息'));
-            if (x.post && x.post !== '已送出' && x.post !== '無截圖') parts.push('圖片未貼上（' + x.post + '）');
-            return parts.join('；') || '無資料';
-          }
-
-          let md = '### ' + title + '\n\n| # | 名稱 | 結果 | HTTP | 備註 | 重試 | 截圖大小 | 貼圖 |\n|---|---|---|---|---|---|---|---|\n';
-          for (const x of res) {
-            md += '| ' + [x.n, x.name, x.state, x.status, String(x.note).replace(/\|/g, '/'), x.tries > 1 ? '是' : '', x.size, x.post || ''].join(' | ') + ' |\n';
-          }
-          md += '\n貼圖欄的「已送出」只代表 Power Automate 已收到，頻道是否真的出現圖片，請看該流程的執行記錄。\n';
-          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);
-
-          const body = [
-            { type: 'TextBlock', text: title, weight: 'Bolder', size: 'Medium', color: bad.length ? 'Attention' : 'Good', wrap: true },
-            { type: 'TextBlock', text: '合庫外網網站連線檢核（GitHub Actions）。檢查時間：台北時間 ' + now, wrap: true, isSubtle: true, spacing: 'None' }
-          ];
-          if (bad.length) {
-            body.push({ type: 'TextBlock', text: '異常項目：' + bad.map(x => x.n + ' ' + x.name).join('、'), wrap: true, color: 'Attention', weight: 'Bolder' });
-          }
-          body.push({ type: 'FactSet', facts: res.map(x => ({ title: x.n + ' ' + x.name, value: desc(x) })) });
-          const payload = {
-            type: 'message',
-            attachments: [{
-              contentType: 'application/vnd.microsoft.card.adaptive',
-              contentUrl: null,
-              content: {
-                $schema: 'http://adaptivecards.io/schemas/adaptive-card.json',
-                type: 'AdaptiveCard',
-                version: '1.4',
-                body: body,
-                actions: [{ type: 'Action.OpenUrl', title: '開啟執行紀錄', url: process.env.RUN_URL }]
-              }
-            }]
-          };
-          fs.writeFileSync('payload.json', JSON.stringify(payload));
-          fs.appendFileSync(process.env.GITHUB_OUTPUT, 'failed=' + bad.length + '\n');
-          console.log(title);
-          EOF
-          node card.js
-
-      - name: 4 送卡片到 Teams
-        if: ${{ !cancelled() }}
-        env:
-          WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
+          KIND: ${{ inputs.which }}
+          WEBHOOK_URL: ${{ inputs.which == 'image' && secrets.TEAMS_IMAGE_WEBHOOK_URL || secrets.TEAMS_WEBHOOK_URL }}
         run: |
           if [ -z "$WEBHOOK_URL" ]; then
-            echo "::error::TEAMS_WEBHOOK_URL secret is not configured."
+            echo "::error::這個 secret 沒有設定"
             exit 1
           fi
-          if [ ! -f payload.json ]; then
-            printf '{"type":"message","attachments":[{"contentType":"application/vnd.microsoft.card.adaptive","content":{"$schema":"http://adaptivecards.io/schemas/adaptive-card.json","type":"AdaptiveCard","version":"1.4","body":[{"type":"TextBlock","text":"網站連線檢核無法完成（腳本未產生結果）","weight":"Bolder","color":"Attention","wrap":true}],"actions":[{"type":"Action.OpenUrl","title":"開啟執行紀錄","url":"%s"}]}}]}' "$RUN_URL" > payload.json
-          fi
-          curl --silent --show-error --fail-with-body \
-            --request POST \
-            --header "Content-Type: application/json" \
-            --data @payload.json \
-            "$WEBHOOK_URL"
+          HOST=$(printf '%s' "$WEBHOOK_URL" | sed -E 's#^(https?://[^/]+).*#\1#')
+          ID=$(printf '%s' "$WEBHOOK_URL" | grep -oE 'workflows/[0-9a-fA-F]{32}' | head -1 | cut -d/ -f2 || true)
+          SHORT="${ID:0:8}"
+          [ -z "$SHORT" ] && SHORT="（無法辨識）"
+          echo "測試項目：$KIND"
+          echo "主機：$HOST"
+          echo "流程代碼前 8 碼：$SHORT"
 
-      - name: 5 有異常就讓工作流程失敗
-        if: ${{ !cancelled() && steps.card.outputs.failed != '0' }}
-        run: |
-          echo "有異常項目：${{ steps.card.outputs.failed }}（空值表示摘要步驟本身出錯）"
-          exit 1
+          node - <<'EOF'
+          const zlib = require('zlib');
+          const fs = require('fs');
+          const kind = process.env.KIND;
+          const stamp = new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Taipei' }).replace(/-/g, '/');
+
+          function crc32(buf) {
+            let crc = 0xffffffff;
+            for (let n = 0; n < buf.length; n++) {
+              let c = (crc ^ buf[n]) & 0xff;
+              for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+              crc = (crc >>> 8) ^ c;
+            }
+            return (crc ^ 0xffffffff) >>> 0;
+          }
+          function chunk(type, data) {
+            const len = Buffer.alloc(4); len.writeUInt32BE(data.length);
+            const td = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+            const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(td));
+            return Buffer.concat([len, td, crc]);
+          }
+          function makePng(w, h) {
+            const colors = [[220, 50, 47], [253, 126, 20], [250, 204, 21], [34, 160, 80], [37, 99, 235], [126, 34, 206]];
+            const row = Buffer.alloc(1 + w * 3);
+            const raw = Buffer.alloc(h * row.length);
+            for (let y = 0; y < h; y++) {
+              const off = y * row.length;
+              raw[off] = 0;
+              for (let x = 0; x < w; x++) {
+                const c = colors[Math.floor(x * colors.length / w)];
+                const shade = y < h / 2 ? 1 : 0.6;
+                raw[off + 1 + x * 3] = Math.round(c[0] * shade);
+                raw[off + 2 + x * 3] = Math.round(c[1] * shade);
+                raw[off + 3 + x * 3] = Math.round(c[2] * shade);
+              }
+            }
+            const ihdr = Buffer.alloc(13);
+            ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4);
+            ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+            return Buffer.concat([
+              Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+              chunk('IHDR', ihdr),
+              chunk('IDAT', zlib.deflateSync(raw)),
+              chunk('IEND', Buffer.alloc(0))
+            ]);
+          }
+
+          let payload;
+          if (kind === 'image') {
+            const png = makePng(600, 240);
+            payload = {
+              title: '測試圖片（一個一個測試）' + stamp,
+              contentType: 'image/png',
+              contentBytes: png.toString('base64')
+            };
+            console.log('PNG bytes = ' + png.length);
+          } else {
+            payload = {
+              type: 'message',
+              attachments: [{
+                contentType: 'application/vnd.microsoft.card.adaptive',
+                contentUrl: null,
+                content: {
+                  $schema: 'http://adaptivecards.io/schemas/adaptive-card.json',
+                  type: 'AdaptiveCard',
+                  version: '1.4',
+                  body: [
+                    { type: 'TextBlock', text: '測試卡片（一個一個測試）', weight: 'Bolder', size: 'Medium', wrap: true },
+                    { type: 'TextBlock', text: '時間：' + stamp + '。這是測試，不是檢核結果。', wrap: true, isSubtle: true, spacing: 'None' }
+                  ]
+                }
+              }]
+            };
+          }
+          fs.writeFileSync('payload.json', JSON.stringify(payload));
+          console.log('payload bytes = ' + fs.statSync('payload.json').size);
+          EOF
+
+          HTTP=$(curl -sS -o resp.txt -w '%{http_code}' --max-time 60 \
+            --request POST --header 'Content-Type: application/json' \
+            --data @payload.json "$WEBHOOK_URL" || echo ERR)
+          echo "HTTP $HTTP"
+          echo "回應前 300 字：$(head -c 300 resp.txt 2>/dev/null)"
+          case "$HTTP" in
+            2*) echo "已送出，請看聊天室，並查看對應流程的執行記錄" ;;
+            *) echo "::error::送出失敗（HTTP $HTTP）"; exit 1 ;;
+          esac

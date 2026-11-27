@@ -1,4 +1,4 @@
-name: screenshot-all-teams
+name: screenshot-all-teams-v3.yml
 on:
   workflow_dispatch:
   # 需要排程時，取消下面三行的註解。UTC 00:00 = 台灣 08:00，週一到週五

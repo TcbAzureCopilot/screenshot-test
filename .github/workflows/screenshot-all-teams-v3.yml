@@ -1,0 +1,358 @@
+name: screenshot-all-teams
+on:
+  workflow_dispatch:
+  # 需要排程時，取消下面三行的註解。UTC 00:00 = 台灣 08:00，週一到週五
+  # schedule:
+  #   - cron: '0 0 * * 1-5'
+
+permissions:
+  contents: read
+
+jobs:
+  shot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - run: npm init -y && npm i playwright
+      - run: npx playwright install --with-deps chromium
+
+      - name: 1 截圖與檢核
+        run: |
+          cat > shot.js <<'EOF'
+          const { chromium } = require('playwright');
+          const fs = require('fs');
+          const net = require('net');
+          const dns = require('dns').promises;
+          const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
+          const MIN_BYTES = 10 * 1024; // 小於此大小視為疑似空白，可自行調整
+          const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+          // pin: true 表示首次連線失敗時，改找可連線的 IP 並指定該 IP 重試（目前只有 16 使用）
+          // knownIps 是已知可連線的 IP，會優先測試；若失效，會再用 DNS 重新找
+          const sites = [
+            { n: '01', name: '銀行官網', url: 'https://www.tcb-bank.com.tw/' },
+            { n: '02', name: '合庫金控官網', url: 'https://www.tcfhc.com.tw/' },
+            { n: '03', name: '個人網路銀行', url: 'https://cobank.tcb-bank.com.tw/TCB.TWNB.IDV.WEB/' },
+            { n: '04', name: '網路銀行', url: 'https://cobank.tcb-bank.com.tw' },
+            { n: '05', name: '個人網銀-信用卡金融卡專區', url: 'https://cobank.tcb-bank.com.tw/TCB.TWNB.IDV.NEW.WEB/General/cCardLogin' },
+            { n: '06', name: '企業網路銀行', url: 'https://cobank.tcb-bank.com.tw', mode: 'popup', wait: 30 },
+            { n: '07', name: '合庫銀行eATM', url: 'https://eatm.tcb-bank.com.tw' },
+            { n: '08', name: '金邊分行網銀', url: 'https://ebankkh.tcb-bank.com.tw:446/TCB.PPNB.CORP.WEB/bank.jsp', tw: true },
+            { n: '09', name: '香港網銀入口', url: 'https://ebank.tcb-bank.com.hk/TCB.HKNB.CORP.WEB/bank.jsp' },
+            { n: '10', name: '大陸網銀', url: 'https://cobank.tcbbk.com.cn/TCB.CNNB.CORP.WEB/Home/Login', tw: true, wait: 15, timeout: 60000 },
+            { n: '11', name: '合作金庫全球金融網', url: 'https://feoi.tcb-bank.com.tw' },
+            { n: '12', name: '智能客服', url: 'https://robot.tcb-bank.com.tw/Webhook/', wait: 15 },
+            { n: '13', name: '媒體檔案傳輸系統', url: 'https://webftp.tcb-bank.com.tw/FileTrans/viewLoginDmz.action' },
+            { n: '14', name: '學費代收系統', url: 'https://ars.tcb-bank.com.tw/' },
+            { n: '15', name: '線上取號', url: 'https://otn.tcb-bank.com.tw/ACweb/', timeout: 15000, pin: true, knownIps: ['210.202.44.232'] },
+            { n: '16', name: '數位學習', url: 'https://tcb-elearning.tcb-bank.com.tw/RWD/LoginPage.aspx' },
+            { n: '17', name: '金庫幣', url: 'https://mpp.tcb-bank.com.tw/', wait: 15 },
+            { n: '18', name: 'Mpos', url: 'https://mpos.tcb-bank.com.tw/erc/Login/Login.aspx' },
+            { n: '19', name: 'EPGW', url: 'https://epgw.tcb-bank.com.tw/epgw-madm/' },
+            { n: '20', name: '信託服務網', url: 'https://trusts.tcb-bank.com.tw/eTrust/' },
+            { n: '21', name: '智能理財', url: 'https://irobo.tcb-bank.com.tw/irobo' },
+            { n: '22', name: '財管系統滿意度調查', url: 'https://wms.tcb-bank.com.tw/' },
+            { n: '23', name: 'e帳單代收系統', url: 'https://ebilling.tcb-bank.com.tw' },
+            { n: '24', name: '供應商查詢系統', url: 'https://mbbank.tcb-bank.com.tw/QSMS/' },
+            { n: '25', name: '金融友善服務專區', url: 'https://accessibility.tcb-bank.com.tw/accessibility/home', tw: true, wait: 5 },
+            { n: '26', name: '票券保管銀行', url: 'https://ebills.tcb-bank.com.tw' },
+            { n: '27', name: '新一代信貸系統', url: 'https://cobank.tcb-bank.com.tw/TCB.LOAN.SERVICE/PersonalLoan/Index', wait: 10 },
+            { n: '28', name: '客戶臨櫃滿意度問卷', url: 'https://css.tcb-bank.com.tw/' }
+          ];
+
+          // ---pin-helpers-start
+          function tcpOk(ip, port, ms) {
+            return new Promise(resolve => {
+              const sock = net.connect({ host: ip, port: port });
+              let done = false;
+              const timer = setTimeout(() => finish(false), ms);
+              function finish(ok) {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                sock.destroy();
+                resolve(ok);
+              }
+              sock.on('connect', () => finish(true));
+              sock.on('error', () => finish(false));
+            });
+          }
+
+          async function findReachableIp(host, port, known, opts) {
+            const lookups = (opts && opts.lookups) || 12;
+            const gapMs = (opts && opts.gapMs) || 3000;
+            const probeMs = (opts && opts.probeMs) || 5000;
+            const tested = new Map();
+            async function probe(ips) {
+              const fresh = ips.filter(ip => !tested.has(ip));
+              const rs = await Promise.all(fresh.map(async ip => {
+                const ok = await tcpOk(ip, port, probeMs);
+                tested.set(ip, ok);
+                return ok ? ip : null;
+              }));
+              return rs.find(Boolean) || null;
+            }
+            let ip = await probe(known || []);
+            if (ip) return { ip: ip, tested: tested };
+            for (let i = 0; i < lookups; i++) {
+              let ips = [];
+              try { ips = (await dns.lookup(host, { all: true, family: 4 })).map(a => a.address); } catch (e) {}
+              ip = await probe(ips);
+              if (ip) return { ip: ip, tested: tested };
+              await sleep(gapMs);
+            }
+            return { ip: null, tested: tested };
+          }
+          // ---pin-helpers-end
+
+          function newCtx(b, s) {
+            const o = { viewport: { width: 1280, height: 800 }, userAgent: UA, ignoreHTTPSErrors: true };
+            if (s.tw) {
+              o.locale = 'zh-TW';
+              o.timezoneId = 'Asia/Taipei';
+              o.extraHTTPHeaders = { 'Accept-Language': 'zh-TW,zh;q=0.9' };
+            }
+            return b.newContext(o);
+          }
+
+          async function shootNormal(b, s) {
+            const ctx = await newCtx(b, s);
+            const p = await ctx.newPage();
+            let status = '', note = '';
+            try {
+              const r = await p.goto(s.url, { timeout: s.timeout || 30000, waitUntil: 'commit' });
+              status = r ? r.status() : '';
+              await p.waitForLoadState('load', { timeout: 15000 }).catch(() => { note = '載入逾時(仍截圖)'; });
+              await p.waitForTimeout((s.wait || 3) * 1000);
+              await p.screenshot({ path: 'shots/' + s.n + '.png' });
+              const ok = !(status && status >= 400);
+              return { ok: ok, status: status, note: ok ? note : 'HTTP ' + status };
+            } catch (e) {
+              return { ok: false, status: status, note: e.message.split('\n')[0] };
+            } finally {
+              await ctx.close();
+            }
+          }
+
+          async function shootPopup(b, s) {
+            const ctx = await newCtx(b, s);
+            const page = await ctx.newPage();
+            try {
+              await page.goto(s.url, { timeout: 30000, waitUntil: 'commit' });
+              await page.waitForLoadState('load', { timeout: 15000 }).catch(() => {});
+              await page.waitForTimeout(3000);
+              const link = page.locator('a[onclick*="TCB.TWNB.CORP.WEB"]').first();
+              const results = await Promise.all([
+                ctx.waitForEvent('page', { timeout: 10000 }),
+                link.evaluate(el => el.click())
+              ]);
+              const popup = results[0];
+              await popup.setViewportSize({ width: 1024, height: 768 });
+              await popup.waitForTimeout((s.wait || 30) * 1000);
+              await popup.screenshot({ path: 'shots/' + s.n + '.png' });
+              return { ok: true, status: '', note: '新視窗' };
+            } catch (e) {
+              return { ok: false, status: '', note: e.message.split('\n')[0] };
+            } finally {
+              await ctx.close();
+            }
+          }
+
+          (async () => {
+            const b = await chromium.launch();
+            fs.mkdirSync('shots', { recursive: true });
+            const res = [];
+            for (const s of sites) {
+              const f = 'shots/' + s.n + '.png';
+              if (fs.existsSync(f)) fs.unlinkSync(f);
+              const run = br => (s.mode === 'popup' ? shootPopup(br, s) : shootNormal(br, s));
+              let r = await run(b);
+              let tries = 1, pinned = '', extra = '';
+              if (!r.ok) {
+                if (s.pin) {
+                  const u = new URL(s.url);
+                  const port = Number(u.port) || (u.protocol === 'https:' ? 443 : 80);
+                  const found = await findReachableIp(u.hostname, port, s.knownIps, s.pinOpts);
+                  if (found.ip) {
+                    const pb = await chromium.launch({ args: ['--host-resolver-rules=MAP ' + u.hostname + ' ' + found.ip] });
+                    try { r = await run(pb); } finally { await pb.close(); }
+                    tries = 2;
+                    if (r.ok) { pinned = found.ip; extra = '首次連線失敗，改指定IP ' + found.ip; }
+                    else { extra = '指定IP ' + found.ip + ' 仍失敗'; }
+                  } else {
+                    extra = '已測IP皆無法連線：' + Array.from(found.tested.entries()).map(e => e[0] + (e[1] ? '通' : '不通')).join('、');
+                  }
+                } else {
+                  await sleep(5000);
+                  r = await run(b);
+                  tries = 2;
+                }
+              }
+              const size = fs.existsSync(f) ? fs.statSync(f).size : 0;
+              let state = r.ok ? '正常' : '失敗';
+              if (r.ok && size < MIN_BYTES) state = '疑似空白';
+              const note = [r.note, extra].filter(Boolean).join('；');
+              res.push({ n: s.n, name: s.name, state: state, status: r.status, note: note, tries: tries, size: size, pinned: pinned });
+              console.log([s.n, s.name, state, r.status, note, 'tries=' + tries, 'size=' + size].join(' | '));
+            }
+            await b.close();
+            fs.writeFileSync('results.json', JSON.stringify(res));
+          })();
+          EOF
+          node shot.js
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: screenshots
+          path: shots/
+
+      - name: 2 每張圖一則貼到頻道
+        if: ${{ !cancelled() }}
+        env:
+          IMAGE_WEBHOOK_URL: ${{ secrets.TEAMS_IMAGE_WEBHOOK_URL }}
+        run: |
+          cat > post.js <<'EOF'
+          const fs = require('fs');
+          const url = process.env.IMAGE_WEBHOOK_URL;
+          const sleep = ms => new Promise(r => setTimeout(r, ms));
+          function stampTW() {
+            const parts = new Intl.DateTimeFormat('en-CA', {
+              timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit',
+              hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+            }).formatToParts(new Date());
+            const g = t => parts.find(p => p.type === t).value;
+            return g('year') + '/' + g('month') + '/' + g('day') + ' ' + g('hour') + ':' + g('minute') + ':' + g('second');
+          }
+          const stamp = stampTW();
+
+          async function send(payload) {
+            const r = await fetch(url, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+              signal: AbortSignal.timeout(90000)
+            });
+            return r.status;
+          }
+
+          (async () => {
+            const res = JSON.parse(fs.readFileSync('results.json', 'utf8'));
+            for (const x of res) {
+              const f = 'shots/' + x.n + '.png';
+              if (!fs.existsSync(f)) { x.post = '無截圖'; continue; }
+              if (!url) { x.post = '未設定TEAMS_IMAGE_WEBHOOK_URL'; continue; }
+              const b64 = fs.readFileSync(f).toString('base64');
+              const payload = {
+                title: '網站連線檢核 ' + x.n + ' ' + x.name + '（' + x.state + (x.pinned ? '，指定IP ' + x.pinned : '') + '）' + stamp,
+                contentType: 'image/png',
+                contentBytes: b64
+              };
+              let st = '';
+              for (let i = 0; i < 2; i++) {
+                try { st = await send(payload); } catch (e) { st = 'ERR ' + String(e.message).slice(0, 60); }
+                if (typeof st === 'number' && st >= 200 && st < 300) break;
+                await sleep(5000);
+              }
+              const ok = typeof st === 'number' && st >= 200 && st < 300;
+              x.post = ok ? '已送出' : '失敗 ' + st;
+              console.log(x.n, x.post, 'base64 bytes=' + b64.length);
+              await sleep(3000);
+            }
+            fs.writeFileSync('results.json', JSON.stringify(res));
+          })();
+          EOF
+          node post.js
+
+      - name: 3 產生摘要與 Teams 卡片
+        id: card
+        if: ${{ !cancelled() }}
+        run: |
+          cat > card.js <<'EOF'
+          const fs = require('fs');
+          const res = JSON.parse(fs.readFileSync('results.json', 'utf8'));
+          const bad = res.filter(x => x.state !== '正常' || x.post !== '已送出');
+          const total = res.length;
+          function stampTW() {
+            const parts = new Intl.DateTimeFormat('en-CA', {
+              timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit',
+              hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+            }).formatToParts(new Date());
+            const g = t => parts.find(p => p.type === t).value;
+            return g('year') + '/' + g('month') + '/' + g('day') + ' ' + g('hour') + ':' + g('minute') + ':' + g('second');
+          }
+          const now = stampTW();
+          const title = (bad.length ? '網站連線檢核異常 ' + bad.length + ' 項' : '網站連線檢核正常') + '（正常 ' + (total - bad.length) + '/' + total + '）';
+
+          function desc(x) {
+            if (x.state === '正常' && x.post === '已送出') {
+              return x.pinned ? '正常（首次連線失敗，改用指定IP ' + x.pinned + '）' : '正常';
+            }
+            const parts = [];
+            if (x.state !== '正常') parts.push(x.state + '：' + (x.note || '無訊息'));
+            if (x.post && x.post !== '已送出' && x.post !== '無截圖') parts.push('圖片未貼上（' + x.post + '）');
+            return parts.join('；') || '無資料';
+          }
+
+          let md = '### ' + title + '\n\n| # | 名稱 | 結果 | HTTP | 備註 | 重試 | 截圖大小 | 貼圖 |\n|---|---|---|---|---|---|---|---|\n';
+          for (const x of res) {
+            md += '| ' + [x.n, x.name, x.state, x.status, String(x.note).replace(/\|/g, '/'), x.tries > 1 ? '是' : '', x.size, x.post || ''].join(' | ') + ' |\n';
+          }
+          md += '\n貼圖欄的「已送出」只代表 Power Automate 已收到，頻道是否真的出現圖片，請看該流程的執行記錄。\n';
+          fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);
+
+          const body = [
+            { type: 'TextBlock', text: title, weight: 'Bolder', size: 'Medium', color: bad.length ? 'Attention' : 'Good', wrap: true },
+            { type: 'TextBlock', text: '合庫外網網站連線檢核（GitHub Actions）。檢查時間：台北時間 ' + now, wrap: true, isSubtle: true, spacing: 'None' }
+          ];
+          if (bad.length) {
+            body.push({ type: 'TextBlock', text: '異常項目：' + bad.map(x => x.n + ' ' + x.name).join('、'), wrap: true, color: 'Attention', weight: 'Bolder' });
+          }
+          body.push({ type: 'FactSet', facts: res.map(x => ({ title: x.n + ' ' + x.name, value: desc(x) })) });
+          const payload = {
+            type: 'message',
+            attachments: [{
+              contentType: 'application/vnd.microsoft.card.adaptive',
+              contentUrl: null,
+              content: {
+                $schema: 'http://adaptivecards.io/schemas/adaptive-card.json',
+                type: 'AdaptiveCard',
+                version: '1.4',
+                body: body,
+                actions: [{ type: 'Action.OpenUrl', title: '開啟執行紀錄', url: process.env.RUN_URL }]
+              }
+            }]
+          };
+          fs.writeFileSync('payload.json', JSON.stringify(payload));
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, 'failed=' + bad.length + '\n');
+          console.log(title);
+          EOF
+          node card.js
+
+      - name: 4 送卡片到 Teams
+        if: ${{ !cancelled() }}
+        env:
+          WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
+        run: |
+          if [ -z "$WEBHOOK_URL" ]; then
+            echo "::error::TEAMS_WEBHOOK_URL secret is not configured."
+            exit 1
+          fi
+          if [ ! -f payload.json ]; then
+            printf '{"type":"message","attachments":[{"contentType":"application/vnd.microsoft.card.adaptive","content":{"$schema":"http://adaptivecards.io/schemas/adaptive-card.json","type":"AdaptiveCard","version":"1.4","body":[{"type":"TextBlock","text":"網站連線檢核無法完成（腳本未產生結果）","weight":"Bolder","color":"Attention","wrap":true}],"actions":[{"type":"Action.OpenUrl","title":"開啟執行紀錄","url":"%s"}]}}]}' "$RUN_URL" > payload.json
+          fi
+          curl --silent --show-error --fail-with-body \
+            --request POST \
+            --header "Content-Type: application/json" \
+            --data @payload.json \
+            "$WEBHOOK_URL"
+
+      - name: 5 有異常就讓工作流程失敗
+        if: ${{ !cancelled() && steps.card.outputs.failed != '0' }}
+        run: |
+          echo "有異常項目：${{ steps.card.outputs.failed }}（空值表示摘要步驟本身出錯）"
+          exit 1

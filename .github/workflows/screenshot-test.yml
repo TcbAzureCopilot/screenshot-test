@@ -1,127 +1,136 @@
-name: test-webhooks
+name: diagnose-site
 on:
   workflow_dispatch:
     inputs:
-      which:
-        description: '要測哪一個（image=圖片網址，card=卡片網址）'
-        type: choice
-        options:
-          - image
-          - card
-        default: image
+      host:
+        description: '主機名稱（不含 https://）'
+        default: 'webftp.tcb-bank.com.tw'
+      path:
+        description: '路徑'
+        default: '/FileTrans/viewLoginDmz.action'
+      port:
+        description: '連接埠'
+        default: '443'
+      seeds:
+        description: '額外要測的 IP（空白分隔，可留空）'
+        default: '210.202.44.246'
 
 permissions:
   contents: read
 
 jobs:
-  test:
+  diagnose:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 30
+    env:
+      TARGET_HOST: ${{ inputs.host }}
+      TARGET_PATH: ${{ inputs.path }}
+      PORT: ${{ inputs.port }}
+      SEEDS: ${{ inputs.seeds }}
     steps:
+      - name: A DNS 取樣，並逐一指定每個 IP 用 curl 測試
+        run: |
+          cat > ips.sh <<'EOF'
+          #!/bin/bash
+          H="$TARGET_HOST"; PORT="${PORT:-443}"; PATHP="${TARGET_PATH:-/}"
+          SCHEME="${SCHEME:-https}"
+          LOOKUPS="${LOOKUPS:-20}"; GAP="${GAP:-3}"; TRIES="${TRIES:-5}"
+          UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36'
+          echo "Runner 對外 IP: $(curl -s -m 10 https://api.ipify.org || echo 取得失敗)"
+          echo
+          echo "DNS 取樣：$H，共 $LOOKUPS 次，每次間隔 $GAP 秒"
+          : > seen.txt
+          for i in $(seq 1 "$LOOKUPS"); do
+            ips=$(getent ahostsv4 "$H" | awk '{print $1}' | sort -u | tr '\n' ' ')
+            echo "第 $i 次：$ips"
+            for ip in $ips; do echo "$ip" >> seen.txt; done
+            sleep "$GAP"
+          done
+          echo
+          echo "各 IP 出現次數："
+          sort seen.txt | uniq -c | sort -rn
+          for s in $SEEDS; do echo "$s" >> seen.txt; done
+          sort -u seen.txt > ips.txt
+          echo
+          echo "接下來逐一測試的 IP：$(tr '\n' ' ' < ips.txt)"
+          echo
+          echo "| IP | 次 | curl代碼 | HTTP | 連線秒 | TLS秒 | 總秒 | 錯誤 |"
+          echo "|---|---|---|---|---|---|---|---|"
+          : > tally.txt
+          while read -r ip; do
+            ok=0
+            for t in $(seq 1 "$TRIES"); do
+              out=$(curl -sS -o /dev/null -m 20 --connect-timeout 10 -A "$UA" \
+                --resolve "$H:$PORT:$ip" \
+                -w '%{http_code}|%{time_connect}|%{time_appconnect}|%{time_total}' \
+                "$SCHEME://$H:$PORT$PATHP" 2>err.txt)
+              rc=$?
+              err=$(tr '\n' ' ' < err.txt | sed 's/|/\//g')
+              IFS='|' read -r code tc ta tot <<< "$out"
+              [ "$rc" = "0" ] && { [ "${code:0:1}" = "2" ] || [ "${code:0:1}" = "3" ]; } && ok=$((ok+1))
+              echo "| $ip | $t | $rc | $code | $tc | $ta | $tot | $err |"
+              sleep 1
+            done
+            echo "$ip 成功 $ok/$TRIES" >> tally.txt
+          done < ips.txt
+          echo
+          echo "各 IP 成功次數："
+          cat tally.txt
+          EOF
+          bash ips.sh | tee -a "$GITHUB_STEP_SUMMARY"
+
       - uses: actions/setup-node@v4
         with: { node-version: 20 }
+      - run: npm init -y && npm i playwright
+      - run: npx playwright install --with-deps chromium
 
-      - name: 測試 ${{ inputs.which }} 網址（只送 1 筆，不連銀行網站）
-        env:
-          KIND: ${{ inputs.which }}
-          WEBHOOK_URL: ${{ inputs.which == 'image' && secrets.TEAMS_IMAGE_WEBHOOK_URL || secrets.TEAMS_WEBHOOK_URL }}
+      - name: B 瀏覽器：不指定 IP 與指定每個 IP 各測 3 次
         run: |
-          if [ -z "$WEBHOOK_URL" ]; then
-            echo "::error::這個 secret 沒有設定"
-            exit 1
-          fi
-          HOST=$(printf '%s' "$WEBHOOK_URL" | sed -E 's#^(https?://[^/]+).*#\1#')
-          ID=$(printf '%s' "$WEBHOOK_URL" | grep -oE 'workflows/[0-9a-fA-F]{32}' | head -1 | cut -d/ -f2 || true)
-          SHORT="${ID:0:8}"
-          [ -z "$SHORT" ] && SHORT="（無法辨識）"
-          echo "測試項目：$KIND"
-          echo "主機：$HOST"
-          echo "流程代碼前 8 碼：$SHORT"
-
-          node - <<'EOF'
-          const zlib = require('zlib');
+          cat > br.js <<'EOF'
+          const { chromium } = require('playwright');
           const fs = require('fs');
-          const kind = process.env.KIND;
-          const stamp = new Date().toLocaleString('sv-SE', { timeZone: 'Asia/Taipei' }).replace(/-/g, '/');
-
-          function crc32(buf) {
-            let crc = 0xffffffff;
-            for (let n = 0; n < buf.length; n++) {
-              let c = (crc ^ buf[n]) & 0xff;
-              for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-              crc = (crc >>> 8) ^ c;
-            }
-            return (crc ^ 0xffffffff) >>> 0;
-          }
-          function chunk(type, data) {
-            const len = Buffer.alloc(4); len.writeUInt32BE(data.length);
-            const td = Buffer.concat([Buffer.from(type, 'ascii'), data]);
-            const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(td));
-            return Buffer.concat([len, td, crc]);
-          }
-          function makePng(w, h) {
-            const colors = [[220, 50, 47], [253, 126, 20], [250, 204, 21], [34, 160, 80], [37, 99, 235], [126, 34, 206]];
-            const row = Buffer.alloc(1 + w * 3);
-            const raw = Buffer.alloc(h * row.length);
-            for (let y = 0; y < h; y++) {
-              const off = y * row.length;
-              raw[off] = 0;
-              for (let x = 0; x < w; x++) {
-                const c = colors[Math.floor(x * colors.length / w)];
-                const shade = y < h / 2 ? 1 : 0.6;
-                raw[off + 1 + x * 3] = Math.round(c[0] * shade);
-                raw[off + 2 + x * 3] = Math.round(c[1] * shade);
-                raw[off + 3 + x * 3] = Math.round(c[2] * shade);
-              }
-            }
-            const ihdr = Buffer.alloc(13);
-            ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4);
-            ihdr[8] = 8; ihdr[9] = 2; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
-            return Buffer.concat([
-              Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
-              chunk('IHDR', ihdr),
-              chunk('IDAT', zlib.deflateSync(raw)),
-              chunk('IEND', Buffer.alloc(0))
-            ]);
-          }
-
-          let payload;
-          if (kind === 'image') {
-            const png = makePng(600, 240);
-            payload = {
-              title: '測試圖片（一個一個測試）' + stamp,
-              contentType: 'image/png',
-              contentBytes: png.toString('base64')
-            };
-            console.log('PNG bytes = ' + png.length);
-          } else {
-            payload = {
-              type: 'message',
-              attachments: [{
-                contentType: 'application/vnd.microsoft.card.adaptive',
-                contentUrl: null,
-                content: {
-                  $schema: 'http://adaptivecards.io/schemas/adaptive-card.json',
-                  type: 'AdaptiveCard',
-                  version: '1.4',
-                  body: [
-                    { type: 'TextBlock', text: '測試卡片（一個一個測試）', weight: 'Bolder', size: 'Medium', wrap: true },
-                    { type: 'TextBlock', text: '時間：' + stamp + '。這是測試，不是檢核結果。', wrap: true, isSubtle: true, spacing: 'None' }
-                  ]
+          const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
+          const HOST = process.env.TARGET_HOST;
+          const PORT = process.env.PORT || '443';
+          const hostPort = PORT === '443' ? HOST : HOST + ':' + PORT;
+          const URLX = 'https://' + hostPort + (process.env.TARGET_PATH || '/');
+          const TRIES = parseInt(process.env.TRIES || '3', 10);
+          const ips = fs.readFileSync('ips.txt', 'utf8').split('\n').map(s => s.trim()).filter(Boolean);
+          const modes = [{ label: '不指定IP', ip: null }].concat(ips.map(ip => ({ label: ip, ip: ip })));
+          (async () => {
+            const rows = ['| 模式 | 次 | 結果 | HTTP | 送出到回應(秒) | 截圖大小 | 錯誤 |', '|---|---|---|---|---|---|---|'];
+            const tally = [];
+            for (const m of modes) {
+              let ok = 0;
+              for (let i = 1; i <= TRIES; i++) {
+                const args = m.ip ? ['--host-resolver-rules=MAP ' + HOST + ' ' + m.ip] : [];
+                const b = await chromium.launch({ args: args });
+                const ctx = await b.newContext({ viewport: { width: 1280, height: 800 }, userAgent: UA, ignoreHTTPSErrors: true });
+                const p = await ctx.newPage();
+                const t0 = Date.now();
+                let result = '', status = '', t1 = '', size = 0, err = '';
+                try {
+                  const r = await p.goto(URLX, { timeout: 20000, waitUntil: 'commit' });
+                  t1 = ((Date.now() - t0) / 1000).toFixed(1);
+                  status = r ? r.status() : '';
+                  await p.waitForLoadState('load', { timeout: 15000 }).catch(() => {});
+                  await p.waitForTimeout(2000);
+                  size = (await p.screenshot()).length;
+                  result = '成功'; ok++;
+                } catch (e) {
+                  t1 = t1 || ((Date.now() - t0) / 1000).toFixed(1);
+                  result = '失敗';
+                  err = e.message.split('\n')[0].replace(/\|/g, '/');
                 }
-              }]
-            };
-          }
-          fs.writeFileSync('payload.json', JSON.stringify(payload));
-          console.log('payload bytes = ' + fs.statSync('payload.json').size);
+                const line = '| ' + [m.label, i, result, status, t1, size, err].join(' | ') + ' |';
+                rows.push(line); console.log(line);
+                await b.close();
+              }
+              tally.push(m.label + ' 成功 ' + ok + '/' + TRIES);
+            }
+            const out = rows.join('\n') + '\n\n各模式成功次數：\n' + tally.join('\n') + '\n';
+            console.log(out);
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, '\n' + out);
+          })();
           EOF
-
-          HTTP=$(curl -sS -o resp.txt -w '%{http_code}' --max-time 60 \
-            --request POST --header 'Content-Type: application/json' \
-            --data @payload.json "$WEBHOOK_URL" || echo ERR)
-          echo "HTTP $HTTP"
-          echo "回應前 300 字：$(head -c 300 resp.txt 2>/dev/null)"
-          case "$HTTP" in
-            2*) echo "已送出，請看聊天室，並查看對應流程的執行記錄" ;;
-            *) echo "::error::送出失敗（HTTP $HTTP）"; exit 1 ;;
-          esac
+          node br.js

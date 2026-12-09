@@ -1,4 +1,4 @@
-name: diagnose-site
+name: diagnose-stages
 on:
   workflow_dispatch:
     inputs:
@@ -11,126 +11,162 @@ on:
       port:
         description: '連接埠'
         default: '443'
-      seeds:
-        description: '額外要測的 IP（空白分隔，可留空）'
-        default: '210.202.44.246'
+      control:
+        description: '對照站主機（用來證明 runner 網路正常）'
+        default: 'www.tcb-bank.com.tw'
 
 permissions:
   contents: read
 
 jobs:
-  diagnose:
+  stages:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
     env:
       TARGET_HOST: ${{ inputs.host }}
       TARGET_PATH: ${{ inputs.path }}
       PORT: ${{ inputs.port }}
-      SEEDS: ${{ inputs.seeds }}
+      CONTROL_HOST: ${{ inputs.control }}
     steps:
-      - name: A DNS 取樣，並逐一指定每個 IP 用 curl 測試
+      - name: A 分階段：DNS → TCP → TLS → HTTP（目標與對照站）
         run: |
-          cat > ips.sh <<'EOF'
+          cat > stages.sh <<'EOF'
           #!/bin/bash
-          H="$TARGET_HOST"; PORT="${PORT:-443}"; PATHP="${TARGET_PATH:-/}"
-          SCHEME="${SCHEME:-https}"
-          LOOKUPS="${LOOKUPS:-20}"; GAP="${GAP:-3}"; TRIES="${TRIES:-5}"
+          H="$1"; PORT="$2"; PATHP="$3"; LABEL="$4"; SAMPLES="${5:-6}"
+          SCHEME="${SCHEME:-https}"; GAP="${GAP:-2}"
           UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36'
-          echo "Runner 對外 IP: $(curl -s -m 10 https://api.ipify.org || echo 取得失敗)"
-          echo
-          echo "DNS 取樣：$H，共 $LOOKUPS 次，每次間隔 $GAP 秒"
-          : > seen.txt
-          for i in $(seq 1 "$LOOKUPS"); do
-            ips=$(getent ahostsv4 "$H" | awk '{print $1}' | sort -u | tr '\n' ' ')
-            echo "第 $i 次：$ips"
-            for ip in $ips; do echo "$ip" >> seen.txt; done
-            sleep "$GAP"
-          done
-          echo
-          echo "各 IP 出現次數："
-          sort seen.txt | uniq -c | sort -rn
-          for s in $SEEDS; do echo "$s" >> seen.txt; done
-          sort -u seen.txt > ips.txt
-          echo
-          echo "接下來逐一測試的 IP：$(tr '\n' ' ' < ips.txt)"
-          echo
-          echo "| IP | 次 | curl代碼 | HTTP | 連線秒 | TLS秒 | 總秒 | 錯誤 |"
-          echo "|---|---|---|---|---|---|---|---|"
-          : > tally.txt
-          while read -r ip; do
-            ok=0
-            for t in $(seq 1 "$TRIES"); do
-              out=$(curl -sS -o /dev/null -m 20 --connect-timeout 10 -A "$UA" \
-                --resolve "$H:$PORT:$ip" \
-                -w '%{http_code}|%{time_connect}|%{time_appconnect}|%{time_total}' \
-                "$SCHEME://$H:$PORT$PATHP" 2>err.txt)
-              rc=$?
-              err=$(tr '\n' ' ' < err.txt | sed 's/|/\//g')
-              IFS='|' read -r code tc ta tot <<< "$out"
-              [ "$rc" = "0" ] && { [ "${code:0:1}" = "2" ] || [ "${code:0:1}" = "3" ]; } && ok=$((ok+1))
-              echo "| $ip | $t | $rc | $code | $tc | $ta | $tot | $err |"
-              sleep 1
-            done
-            echo "$ip 成功 $ok/$TRIES" >> tally.txt
-          done < ips.txt
-          echo
-          echo "各 IP 成功次數："
-          cat tally.txt
+          now() { date +%s.%N; }
+          el() { awk -v a="$1" -v b="$2" 'BEGIN{printf "%.2f", b-a}'; }
+          row() { echo "| $LABEL | $1 | $2 | $3 | $4 | $5 |"; }
+
+          v4=$(for i in $(seq 1 "$SAMPLES"); do getent ahostsv4 "$H" | awk '{print $1}'; [ "$i" -lt "$SAMPLES" ] && sleep "$GAP"; done | sort -u)
+          v6=$(getent ahostsv6 "$H" | awk '{print $1}' | grep -v '^::ffff:' | sort -u)
+          echo "DNS（$LABEL $H）IPv4：$(echo $v4 | tr '\n' ' ')"
+          echo "DNS（$LABEL $H）IPv6：${v6:-無}"
+          [ -z "$v4" ] && [ -z "$v6" ] && { echo "| $LABEL | - | DNS | 失敗 | - | 查不到任何 IP |"; exit 0; }
+
+          test_ip() {
+            ip="$1"; fam="$2"
+            hp="$ip"; [ "$fam" = 6 ] && hp="[$ip]"
+            last="無"
+            t0=$(now)
+            if timeout 10 bash -c "exec 3<>/dev/tcp/$ip/$PORT" 2>/dev/null; then
+              row "$ip(v$fam)" "1 TCP" "通" "$(el $t0 $(now))" "連線建立"; last="TCP"
+            else
+              row "$ip(v$fam)" "1 TCP" "不通" "$(el $t0 $(now))" "10 秒內無法建立連線"
+              row "$ip(v$fam)" "2 TLS" "略過" "-" "TCP 未通"
+              row "$ip(v$fam)" "3 HTTP" "略過" "-" "TCP 未通"
+              echo "SUMMARY|$LABEL|$ip(v$fam)|$last" >> summary.txt
+              return
+            fi
+            t0=$(now)
+            out=$(echo | timeout 12 openssl s_client -connect "$hp:$PORT" -servername "$H" 2>&1)
+            if echo "$out" | grep -q 'BEGIN CERTIFICATE'; then
+              proto=$(echo "$out" | grep -m1 -E 'Protocol *:' | sed 's/  */ /g')
+              ver=$(echo "$out" | grep -m1 -E 'Verification|Verify return code' | sed 's/  */ /g')
+              row "$ip(v$fam)" "2 TLS" "通" "$(el $t0 $(now))" "${proto:-握手完成}；${ver:-}"; last="TLS"
+            else
+              msg=$(echo "$out" | grep -m1 -iE 'error|timeout|refused|reset' | cut -c1-80)
+              row "$ip(v$fam)" "2 TLS" "不通" "$(el $t0 $(now))" "${msg:-12 秒內未完成握手}"
+              row "$ip(v$fam)" "3 HTTP" "略過" "-" "TLS 未通"
+              echo "SUMMARY|$LABEL|$ip(v$fam)|$last" >> summary.txt
+              return
+            fi
+            out=$(curl -sk -o /dev/null -m 20 --connect-timeout 10 -A "$UA" --resolve "$H:$PORT:$hp" \
+              -w '%{http_code}|%{time_connect}|%{time_appconnect}|%{time_starttransfer}|%{time_total}|%{size_download}' \
+              "$SCHEME://$H:$PORT$PATHP" 2>err.txt)
+            rc=$?
+            IFS='|' read -r code tc ta tt tot sz <<< "$out"
+            err=$(tr '\n' ' ' < err.txt | sed 's/|/\//g' | cut -c1-80)
+            if [ "$rc" = "0" ] && [ "$code" != "000" ]; then
+              row "$ip(v$fam)" "3 HTTP" "通" "$tot" "HTTP $code；首位元組 ${tt}s；下載 ${sz} bytes"; last="HTTP"
+            else
+              row "$ip(v$fam)" "3 HTTP" "不通" "$tot" "curl 代碼 $rc；${err}"
+            fi
+            echo "SUMMARY|$LABEL|$ip(v$fam)|$last" >> summary.txt
+          }
+          for ip in $v4; do test_ip "$ip" 4; done
+          for ip in $v6; do test_ip "$ip" 6; done
           EOF
-          bash ips.sh | tee -a "$GITHUB_STEP_SUMMARY"
+          : > summary.txt
+          bash stages.sh "$CONTROL_HOST" 443 / 對照站 1 > ctrl.txt
+          bash stages.sh "$TARGET_HOST" "$PORT" "$TARGET_PATH" 目標站 6 > tgt.txt
+          {
+            echo "Runner 對外 IP：$(curl -s -m 10 https://api.ipify.org || echo 取得失敗)"
+            echo
+            echo '```'
+            grep -hv '^|' ctrl.txt tgt.txt
+            echo '```'
+            echo
+            echo "| 主機 | IP | 階段 | 結果 | 秒 | 說明 |"
+            echo "|---|---|---|---|---|---|"
+            grep -h '^|' ctrl.txt tgt.txt
+            echo
+            echo "各 IP 最後成功的階段（無／TCP／TLS／HTTP）："
+            sort -u summary.txt | sed 's/^SUMMARY|//; s/|/　/g'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/setup-node@v4
         with: { node-version: 20 }
       - run: npm init -y && npm i playwright
       - run: npx playwright install --with-deps chromium
 
-      - name: B 瀏覽器：不指定 IP 與指定每個 IP 各測 3 次
+      - name: B 瀏覽器：事件記錄、網路層取頁面、截圖是否可用
         run: |
           cat > br.js <<'EOF'
           const { chromium } = require('playwright');
           const fs = require('fs');
           const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
-          const HOST = process.env.TARGET_HOST;
           const PORT = process.env.PORT || '443';
-          const hostPort = PORT === '443' ? HOST : HOST + ':' + PORT;
-          const URLX = 'https://' + hostPort + (process.env.TARGET_PATH || '/');
-          const TRIES = parseInt(process.env.TRIES || '3', 10);
-          const ips = fs.readFileSync('ips.txt', 'utf8').split('\n').map(s => s.trim()).filter(Boolean);
-          const modes = [{ label: '不指定IP', ip: null }].concat(ips.map(ip => ({ label: ip, ip: ip })));
+          const mk = (h, p) => 'https://' + (PORT === '443' ? h : h + ':' + PORT) + p;
+          const targets = [
+            { label: '對照站', url: 'https://' + process.env.CONTROL_HOST + '/' },
+            { label: '目標站', url: mk(process.env.TARGET_HOST, process.env.TARGET_PATH || '/') }
+          ];
+          const rows = ['| 對象 | 次 | goto逾時設定 | goto結果 | HTTP | 事件記錄 | 網路層直接取頁面 | 截圖 |', '|---|---|---|---|---|---|---|---|'];
           (async () => {
-            const rows = ['| 模式 | 次 | 結果 | HTTP | 送出到回應(秒) | 截圖大小 | 錯誤 |', '|---|---|---|---|---|---|---|'];
-            const tally = [];
-            for (const m of modes) {
-              let ok = 0;
-              for (let i = 1; i <= TRIES; i++) {
-                const args = m.ip ? ['--host-resolver-rules=MAP ' + HOST + ' ' + m.ip] : [];
-                const b = await chromium.launch({ args: args });
+            fs.mkdirSync('shots', { recursive: true });
+            const b = await chromium.launch();
+            for (const t of targets) {
+              for (const [i, timeout] of [[1, 20000], [2, 60000]]) {
                 const ctx = await b.newContext({ viewport: { width: 1280, height: 800 }, userAgent: UA, ignoreHTTPSErrors: true });
                 const p = await ctx.newPage();
+                const ev = [];
+                p.on('request', r => { if (r.isNavigationRequest()) ev.push('送出請求'); });
+                p.on('response', r => { if (r.request().isNavigationRequest()) ev.push('收到回應' + r.status()); });
+                p.on('requestfailed', r => { if (r.isNavigationRequest()) ev.push('失敗:' + (r.failure() ? r.failure().errorText : '')); });
+                let gotoRes = '', status = '', direct = '', shot = '';
                 const t0 = Date.now();
-                let result = '', status = '', t1 = '', size = 0, err = '';
                 try {
-                  const r = await p.goto(URLX, { timeout: 20000, waitUntil: 'commit' });
-                  t1 = ((Date.now() - t0) / 1000).toFixed(1);
+                  const r = await p.goto(t.url, { timeout: timeout, waitUntil: 'commit' });
+                  gotoRes = '成功 ' + ((Date.now() - t0) / 1000).toFixed(1) + 's';
                   status = r ? r.status() : '';
-                  await p.waitForLoadState('load', { timeout: 15000 }).catch(() => {});
-                  await p.waitForTimeout(2000);
-                  size = (await p.screenshot()).length;
-                  result = '成功'; ok++;
                 } catch (e) {
-                  t1 = t1 || ((Date.now() - t0) / 1000).toFixed(1);
-                  result = '失敗';
-                  err = e.message.split('\n')[0].replace(/\|/g, '/');
+                  gotoRes = '失敗 ' + ((Date.now() - t0) / 1000).toFixed(1) + 's：' + e.message.split('\n')[0].slice(0, 60);
                 }
-                const line = '| ' + [m.label, i, result, status, t1, size, err].join(' | ') + ' |';
+                try {
+                  const rr = await ctx.request.get(t.url, { timeout: 20000, ignoreHTTPSErrors: true });
+                  direct = 'HTTP ' + rr.status();
+                } catch (e) { direct = '失敗：' + e.message.split('\n')[0].slice(0, 50); }
+                try {
+                  const f = 'shots/' + t.label + '_try' + i + '.png';
+                  await p.waitForTimeout(1000);
+                  const buf = await p.screenshot({ path: f });
+                  shot = '可截圖 ' + buf.length + ' bytes' + (p.url() === 'about:blank' ? '（頁面為空白）' : '');
+                } catch (e) { shot = '失敗：' + e.message.split('\n')[0].slice(0, 50); }
+                const line = '| ' + [t.label, i, timeout / 1000 + 's', gotoRes, status, ev.join(' → ') || '無事件', direct, shot].join(' | ') + ' |';
                 rows.push(line); console.log(line);
-                await b.close();
+                await ctx.close();
               }
-              tally.push(m.label + ' 成功 ' + ok + '/' + TRIES);
             }
-            const out = rows.join('\n') + '\n\n各模式成功次數：\n' + tally.join('\n') + '\n';
-            console.log(out);
-            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, '\n' + out);
+            await b.close();
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, '\n' + rows.join('\n') + '\n');
           })();
           EOF
           node br.js
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: shots-stages
+          path: shots/

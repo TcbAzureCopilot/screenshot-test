@@ -40,7 +40,7 @@ jobs:
           const MIN_BYTES = 10 * 1024; // 小於此大小視為疑似空白，可自行調整
           const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-          // pin: true 表示首次連線失敗時，改找可連線的 IP 並指定該 IP 重試（目前只有 15 線上取號使用）
+          // pin: true 表示首次連線失敗時，改找可連線的 IP 並指定該 IP 重試（目前只有 14 線上取號使用）
           // knownIps 是已知可連線的 IP，會優先測試；若失效，會再用 DNS 重新找
           const sites = [
             { n: '01', name: '銀行官網', url: 'https://www.tcb-bank.com.tw/' },
@@ -55,22 +55,21 @@ jobs:
             { n: '10', name: '大陸網銀', url: 'https://cobank.tcbbk.com.cn/TCB.CNNB.CORP.WEB/Home/Login', tw: true, wait: 15, timeout: 60000 },
             { n: '11', name: '合作金庫全球金融網', url: 'https://feoi.tcb-bank.com.tw' },
             { n: '12', name: '智能客服', url: 'https://robot.tcb-bank.com.tw/Webhook/', wait: 15 },
-            { n: '13', name: '媒體檔案傳輸系統', url: 'https://webftp.tcb-bank.com.tw/FileTrans/viewLoginDmz.action' },
-            { n: '14', name: '學費代收系統', url: 'https://ars.tcb-bank.com.tw/' },
-            { n: '15', name: '線上取號', url: 'https://otn.tcb-bank.com.tw/ACweb/', timeout: 15000, pin: true, knownIps: ['210.202.44.232'] },
-            { n: '16', name: '數位學習', url: 'https://tcb-elearning.tcb-bank.com.tw/RWD/LoginPage.aspx' },
-            { n: '17', name: '金庫幣', url: 'https://mpp.tcb-bank.com.tw/', wait: 15 },
-            { n: '18', name: 'Mpos', url: 'https://mpos.tcb-bank.com.tw/erc/Login/Login.aspx' },
-            { n: '19', name: 'EPGW', url: 'https://epgw.tcb-bank.com.tw/epgw-madm/' },
-            { n: '20', name: '信託服務網', url: 'https://trusts.tcb-bank.com.tw/eTrust/' },
-            { n: '21', name: '智能理財', url: 'https://irobo.tcb-bank.com.tw/irobo' },
-            { n: '22', name: '財管系統滿意度調查', url: 'https://wms.tcb-bank.com.tw/' },
-            { n: '23', name: 'e帳單代收系統', url: 'https://ebilling.tcb-bank.com.tw' },
-            { n: '24', name: '供應商查詢系統', url: 'https://mbbank.tcb-bank.com.tw/QSMS/' },
-            { n: '25', name: '金融友善服務專區', url: 'https://accessibility.tcb-bank.com.tw/accessibility/home', tw: true, wait: 5 },
-            { n: '26', name: '票券保管銀行', url: 'https://ebills.tcb-bank.com.tw' },
-            { n: '27', name: '新一代信貸系統', url: 'https://cobank.tcb-bank.com.tw/TCB.LOAN.SERVICE/PersonalLoan/Index', wait: 10 },
-            { n: '28', name: '客戶臨櫃滿意度問卷', url: 'https://css.tcb-bank.com.tw/' }
+            { n: '13', name: '學費代收系統', url: 'https://ars.tcb-bank.com.tw/' },
+            { n: '14', name: '線上取號', url: 'https://otn.tcb-bank.com.tw/ACweb/', timeout: 15000, pin: true, knownIps: ['210.202.44.232'] },
+            { n: '15', name: '數位學習', url: 'https://tcb-elearning.tcb-bank.com.tw/RWD/LoginPage.aspx' },
+            { n: '16', name: '金庫幣', url: 'https://mpp.tcb-bank.com.tw/', wait: 15 },
+            { n: '17', name: 'Mpos', url: 'https://mpos.tcb-bank.com.tw/erc/Login/Login.aspx' },
+            { n: '18', name: 'EPGW', url: 'https://epgw.tcb-bank.com.tw/epgw-madm/' },
+            { n: '19', name: '信託服務網', url: 'https://trusts.tcb-bank.com.tw/eTrust/' },
+            { n: '20', name: '智能理財', url: 'https://irobo.tcb-bank.com.tw/irobo' },
+            { n: '21', name: '財管系統滿意度調查', url: 'https://wms.tcb-bank.com.tw/' },
+            { n: '22', name: 'e帳單代收系統', url: 'https://ebilling.tcb-bank.com.tw' },
+            { n: '23', name: '供應商查詢系統', url: 'https://mbbank.tcb-bank.com.tw/QSMS/' },
+            { n: '24', name: '金融友善服務專區', url: 'https://accessibility.tcb-bank.com.tw/accessibility/home', tw: true, wait: 5 },
+            { n: '25', name: '票券保管銀行', url: 'https://ebills.tcb-bank.com.tw' },
+            { n: '26', name: '新一代信貸系統', url: 'https://cobank.tcb-bank.com.tw/TCB.LOAN.SERVICE/PersonalLoan/Index', wait: 10 },
+            { n: '27', name: '客戶臨櫃滿意度問卷', url: 'https://css.tcb-bank.com.tw/' }
           ];
 
           // ---pin-helpers-start

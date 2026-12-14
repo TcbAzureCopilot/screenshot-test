@@ -1,19 +1,6 @@
-name: diagnose-multi-runner
+name: diagnose-3sites
 on:
   workflow_dispatch:
-    inputs:
-      host:
-        description: '主機名稱（不含 https://）'
-        default: 'webftp.tcb-bank.com.tw'
-      path:
-        description: '路徑'
-        default: '/FileTrans/viewLoginDmz.action'
-      port:
-        description: '連接埠'
-        default: '443'
-      seeds:
-        description: '額外要測的 IP（空白分隔）'
-        default: '210.202.44.246 203.74.167.63'
 
 permissions:
   contents: read
@@ -21,78 +8,146 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        idx: [1, 2, 3, 4, 5, 6, 7, 8]
+        include:
+          - key: s03
+            label: '03 個人網路銀行'
+            host: cobank.tcb-bank.com.tw
+            path: /TCB.TWNB.IDV.WEB/
+          - key: s13
+            label: '13 學費代收系統'
+            host: ars.tcb-bank.com.tw
+            path: /
+          - key: s17
+            label: '17 Mpos'
+            host: mpos.tcb-bank.com.tw
+            path: /erc/Login/Login.aspx
     env:
-      TARGET_HOST: ${{ inputs.host }}
-      TARGET_PATH: ${{ inputs.path }}
-      PORT: ${{ inputs.port }}
-      SEEDS: ${{ inputs.seeds }}
-      IDX: ${{ matrix.idx }}
+      TARGET_HOST: ${{ matrix.host }}
+      TARGET_PATH: ${{ matrix.path }}
+      KEY: ${{ matrix.key }}
+      LABEL: ${{ matrix.label }}
     steps:
-      - name: 各自用自己的 runner 測 TCP 與 HTTP
+      - name: A 分階段：DNS → TCP → TLS → HTTP（連測兩輪，看是否時好時壞）
         run: |
-          RIP=$(curl -s -m 10 https://api.ipify.org || true)
-          printf '%s' "$RIP" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || RIP=取得失敗
-          echo "job $IDX 的 runner 對外 IP：$RIP"
-          ips=""
-          for i in 1 2 3; do
-            ips="$ips $(getent ahostsv4 "$TARGET_HOST" | awk '{print $1}')"
-            sleep 1
-          done
-          ips=$(printf '%s\n' $ips $SEEDS | sort -u)
-          echo "要測的 IP：$(echo $ips)"
-          : > "row-$IDX.txt"
-          for ip in $ips; do
-            t0=$(date +%s.%N)
-            if timeout 8 bash -c "exec 3<>/dev/tcp/$ip/$PORT" 2>/dev/null; then r=通; else r=不通; fi
-            sec=$(awk -v a="$t0" -v b="$(date +%s.%N)" 'BEGIN{printf "%.1f", b-a}')
-            http="-"
-            if [ "$r" = "通" ]; then
-              http=$(curl -sk -o /dev/null -m 15 --connect-timeout 8 \
-                -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36' \
-                --resolve "$TARGET_HOST:$PORT:$ip" -w '%{http_code}' \
-                "https://$TARGET_HOST:$PORT$TARGET_PATH" 2>/dev/null || true)
-              [ -z "$http" ] && http=無回應
+          cat > stages.sh <<'EOF'
+          #!/bin/bash
+          H="$1"; PORT="$2"; PATHP="$3"; LABEL="$4"; SAMPLES="${5:-6}"
+          SCHEME="${SCHEME:-https}"; GAP="${GAP:-2}"
+          UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36'
+          now() { date +%s.%N; }
+          el() { awk -v a="$1" -v b="$2" 'BEGIN{printf "%.2f", b-a}'; }
+          row() { echo "| $LABEL | $1 | $2 | $3 | $4 | $5 |"; }
+          v4=$(for i in $(seq 1 "$SAMPLES"); do getent ahostsv4 "$H" | awk '{print $1}'; [ "$i" -lt "$SAMPLES" ] && sleep "$GAP"; done | sort -u)
+          echo "DNS（$LABEL $H）IPv4：$(echo $v4 | tr '\n' ' ')"
+          [ -z "$v4" ] && { echo "| $LABEL | - | DNS | 失敗 | - | 查不到任何 IP |"; exit 0; }
+          for ip in $v4; do
+            t0=$(now)
+            if timeout 10 bash -c "exec 3<>/dev/tcp/$ip/$PORT" 2>/dev/null; then
+              row "$ip" "1 TCP" "通" "$(el $t0 $(now))" "連線建立"
+            else
+              row "$ip" "1 TCP" "不通" "$(el $t0 $(now))" "10 秒內無法建立連線"
+              row "$ip" "2 TLS" "略過" "-" "TCP 未通"; row "$ip" "3 HTTP" "略過" "-" "TCP 未通"
+              continue
             fi
-            echo "| $IDX | $RIP | $ip | $r | $sec | $http |" | tee -a "row-$IDX.txt"
+            t0=$(now)
+            out=$(echo | timeout 12 openssl s_client -connect "$ip:$PORT" -servername "$H" 2>&1)
+            if echo "$out" | grep -q 'BEGIN CERTIFICATE'; then
+              proto=$(echo "$out" | grep -m1 -E 'Protocol *:' | sed 's/  */ /g')
+              row "$ip" "2 TLS" "通" "$(el $t0 $(now))" "${proto:-握手完成}"
+            else
+              msg=$(echo "$out" | grep -m1 -iE 'error|timeout|refused|reset' | cut -c1-80)
+              row "$ip" "2 TLS" "不通" "$(el $t0 $(now))" "${msg:-12 秒內未完成握手}"
+              row "$ip" "3 HTTP" "略過" "-" "TLS 未通"
+              continue
+            fi
+            out=$(curl -sk -o /dev/null -m 25 --connect-timeout 10 -A "$UA" --resolve "$H:$PORT:$ip" \
+              -w '%{http_code}|%{time_connect}|%{time_appconnect}|%{time_starttransfer}|%{time_total}|%{size_download}' \
+              "$SCHEME://$H:$PORT$PATHP" 2>err.txt)
+            rc=$?
+            IFS='|' read -r code tc ta tt tot sz <<< "$out"
+            err=$(tr '\n' ' ' < err.txt | sed 's/|/\//g' | cut -c1-80)
+            if [ "$rc" = "0" ] && [ "$code" != "000" ]; then
+              row "$ip" "3 HTTP" "通" "$tot" "HTTP $code；首位元組 ${tt}s；下載 ${sz} bytes"
+            else
+              row "$ip" "3 HTTP" "不通" "$tot" "curl 代碼 $rc；TLS 完成後收到 ${sz:-0} bytes；${err}"
+            fi
           done
+          EOF
+          {
+            echo "### $LABEL（$TARGET_HOST）"
+            echo "Runner 對外 IP：$(curl -s -m 10 https://api.ipify.org | grep -E '^[0-9.]+$' || echo 取得失敗)"
+            echo
+            bash stages.sh www.tcb-bank.com.tw 443 / 對照站 1 > c.txt
+            bash stages.sh "$TARGET_HOST" 443 "$TARGET_PATH" 第1輪 6 > r1.txt
+            sleep 20
+            bash stages.sh "$TARGET_HOST" 443 "$TARGET_PATH" 第2輪 3 > r2.txt
+            echo '```'
+            grep -hv '^|' c.txt r1.txt r2.txt
+            echo '```'
+            echo
+            echo "| 輪次 | IP | 階段 | 結果 | 秒 | 說明 |"
+            echo "|---|---|---|---|---|---|"
+            grep -h '^|' c.txt r1.txt r2.txt
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - run: npm init -y && npm i playwright
+      - run: npx playwright install --with-deps chromium
+
+      - name: B 瀏覽器：連開 3 次，記錄畫面內容與失敗的請求
+        run: |
+          cat > br.js <<'EOF'
+          const { chromium } = require('playwright');
+          const fs = require('fs');
+          const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
+          const URLX = 'https://' + process.env.TARGET_HOST + process.env.TARGET_PATH;
+          const KEY = process.env.KEY;
+          const rows = ['### 瀏覽器：' + process.env.LABEL, '', '| 次 | goto結果 | HTTP | 文字長度 | 畫面文字前 40 字 | 截圖大小 | 失敗請求數 | HTTP≥400 數 | 例子 |', '|---|---|---|---|---|---|---|---|---|'];
+          (async () => {
+            fs.mkdirSync('shots', { recursive: true });
+            const b = await chromium.launch();
+            for (let i = 1; i <= 3; i++) {
+              const ctx = await b.newContext({ viewport: { width: 1280, height: 800 }, userAgent: UA, ignoreHTTPSErrors: true });
+              const p = await ctx.newPage();
+              const failed = [], bad = [];
+              p.on('requestfailed', r => failed.push((r.failure() ? r.failure().errorText : '') + ' ' + r.url().slice(0, 70)));
+              p.on('response', r => { if (r.status() >= 400) bad.push(r.status() + ' ' + r.url().slice(0, 70)); });
+              const t0 = Date.now();
+              let res = '', status = '', textLen = '', text = '', size = 0;
+              try {
+                const r = await p.goto(URLX, { timeout: 30000, waitUntil: 'commit' });
+                status = r ? r.status() : '';
+                res = '成功 ' + ((Date.now() - t0) / 1000).toFixed(1) + 's';
+                await p.waitForLoadState('load', { timeout: 15000 }).catch(() => { res += '（載入逾時）'; });
+                await p.waitForTimeout(4000);
+                const t = await p.evaluate(() => document.body ? document.body.innerText.trim().replace(/\s+/g, ' ') : '(no body)').catch(() => '(evaluate失敗)');
+                textLen = t.length; text = t.slice(0, 40);
+                const f = 'shots/' + KEY + '_try' + i + '.png';
+                await p.screenshot({ path: f });
+                size = fs.statSync(f).size;
+              } catch (e) {
+                res = '失敗 ' + ((Date.now() - t0) / 1000).toFixed(1) + 's：' + e.message.split('\n')[0].slice(0, 50);
+              }
+              const ex = (failed[0] || bad[0] || '').replace(/\|/g, '/');
+              const line = '| ' + [i, res, status, textLen, String(text).replace(/\|/g, '/'), size, failed.length, bad.length, ex].join(' | ') + ' |';
+              rows.push(line); console.log(line);
+              await ctx.close();
+              await new Promise(r => setTimeout(r, 5000));
+            }
+            await b.close();
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, '\n' + rows.join('\n') + '\n');
+          })();
+          EOF
+          node br.js
 
       - uses: actions/upload-artifact@v4
-        if: ${{ always() }}
+        if: ${{ !cancelled() }}
         with:
-          name: rows-${{ matrix.idx }}
-          path: row-${{ matrix.idx }}.txt
+          name: shots-${{ matrix.key }}
+          path: shots/
           if-no-files-found: ignore
-
-  summary:
-    needs: probe
-    if: ${{ always() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: rows-*
-          merge-multiple: true
-          path: rows
-      - name: 彙整
-        run: |
-          cat rows/*.txt | sort -t'|' -k2,2n -k4,4 > all.txt
-          {
-            echo "| job | runner 對外 IP | 目標 IP | TCP | 秒 | HTTP |"
-            echo "|---|---|---|---|---|---|"
-            cat all.txt
-            echo
-            echo "各 runner 連得上的 IP 數："
-            awk -F'|' '{gsub(/ /,"",$2); gsub(/ /,"",$3); gsub(/ /,"",$5);
-                        k=$2" （"$3"）"; tot[k]++; if ($5=="通") ok[k]++}
-                       END{for (k in tot) printf "job %s：%d/%d\n", k, ok[k]+0, tot[k]}' all.txt | sort -n
-            echo
-            echo "有幾台 runner 至少連得上一個 IP："
-            awk -F'|' '{gsub(/ /,"",$2); gsub(/ /,"",$5); seen[$2]=1; if ($5=="通") good[$2]=1}
-                       END{n=0; g=0; for (k in seen) {n++; if (k in good) g++}; printf "%d / %d\n", g, n}' all.txt
-          } | tee -a "$GITHUB_STEP_SUMMARY"

@@ -1,4 +1,4 @@
-name: diagnose-2sites-multi
+name: tcp-test-github
 on:
   workflow_dispatch:
 
@@ -6,91 +6,38 @@ permissions:
   contents: read
 
 jobs:
-  probe:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        idx: [1, 2, 3, 4, 5, 6, 7, 8]
-    env:
-      IDX: ${{ matrix.idx }}
-    steps:
-      - name: 每台 runner 各自測 13 與 17（TCP 與 HTTP）
-        run: |
-          cat > probe.sh <<'EOF'
-          #!/bin/bash
-          SCHEME="${SCHEME:-https}"
-          PORT="${PORT:-443}"
-          UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36'
-          RIP=$(curl -s -m 10 https://api.ipify.org || true)
-          printf '%s' "$RIP" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || RIP=取得失敗
-
-          check() {
-            label="$1"; host="$2"; path="$3"; seeds="$4"
-            ips=""
-            for i in 1 2 3; do
-              ips="$ips $(getent ahostsv4 "$host" | awk '{print $1}')"
-              sleep 1
-            done
-            ips=$(printf '%s\n' $ips $seeds | sort -u)
-            for ip in $ips; do
-              t0=$(date +%s.%N)
-              if timeout 8 bash -c "exec 3<>/dev/tcp/$ip/$PORT" 2>/dev/null; then r=通; else r=不通; fi
-              sec=$(awk -v a="$t0" -v b="$(date +%s.%N)" 'BEGIN{printf "%.1f", b-a}')
-              http="-"
-              if [ "$r" = "通" ]; then
-                http=$(curl -sk -o /dev/null -m 15 --connect-timeout 8 -A "$UA" \
-                  --resolve "$host:$PORT:$ip" -w '%{http_code}' \
-                  "$SCHEME://$host:$PORT$path" 2>/dev/null || true)
-                [ -z "$http" ] && http=無回應
-              fi
-              echo "| $IDX | $RIP | $label | $ip | $r | $sec | $http |" | tee -a "row-$IDX.txt"
-            done
-          }
-          EOF
-          source probe.sh
-          echo "job $IDX 的 runner 對外 IP：$RIP"
-          : > "row-$IDX.txt"
-          check "13 學費代收系統" ars.tcb-bank.com.tw / "61.219.233.151"
-          check "17 Mpos" mpos.tcb-bank.com.tw /erc/Login/Login.aspx "60.244.119.157 61.219.233.157"
-
-      - uses: actions/upload-artifact@v4
-        if: ${{ always() }}
-        with:
-          name: rows-${{ matrix.idx }}
-          path: row-${{ matrix.idx }}.txt
-          if-no-files-found: ignore
-
-  summary:
-    needs: probe
-    if: ${{ always() }}
+  tcp:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: rows-*
-          merge-multiple: true
-          path: rows
-      - name: 彙整
+      - name: TCP 443 連線測試（只測能不能連上，不傳任何資料）
         run: |
-          cat rows/*.txt | sort -t'|' -k4,4 -k2,2n -k5,5 > all.txt
-          {
-            echo "| job | runner 對外 IP | 站台 | 目標 IP | TCP | 秒 | HTTP |"
-            echo "|---|---|---|---|---|---|---|"
-            cat all.txt
-            echo
-            echo "各站「至少連得上一個 IP」的 runner 數："
-            awk -F'|' '{for(i=2;i<=7;i++) gsub(/^ +| +$/,"",$i);
-                        site=$4; job=$2; seen[site SUBSEP job]=1; sites[site]=1; jobs[job]=1;
-                        if ($6=="通") good[site SUBSEP job]=1}
-                       END{for (s in sites) {n=0; g=0;
-                             for (j in jobs) {if ((s SUBSEP j) in seen) {n++; if ((s SUBSEP j) in good) g++}}
-                             printf "%s：%d / %d\n", s, g, n}}' all.txt | sort
-            echo
-            echo "各站、各目標 IP 的通過次數："
-            awk -F'|' '{for(i=2;i<=7;i++) gsub(/^ +| +$/,"",$i);
-                        k=$4 "　" $5; tot[k]++; if ($6=="通") ok[k]++}
-                       END{for (k in tot) printf "%s：%d / %d\n", k, ok[k]+0, tot[k]}' all.txt | sort
-          } | tee -a "$GITHUB_STEP_SUMMARY"
+          cat > tcp.sh <<'EOF'
+          #!/bin/bash
+          # 目標：名稱 與 IP。IP 來自先前診斷看到的值；名稱另用 DNS 解析
+          RIP=$(curl -s -m 10 https://api.ipify.org || true)
+          printf '%s' "$RIP" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || RIP=取得失敗
+          echo "測試來源：GitHub 雲端 runner（對外 IP $RIP）"
+          echo "時間：$(TZ=Asia/Taipei date '+%Y/%m/%d %H:%M:%S')（台北）"
+          echo
+          echo "| 目標 | IP | 連線 | 秒 | 說明 |"
+          echo "|---|---|---|---|---|"
+          test_one() {
+            label="$1"; ip="$2"
+            t0=$(date +%s.%N)
+            if timeout 8 bash -c "exec 3<>/dev/tcp/$ip/443" 2>/dev/null; then r="通"; else r="不通"; fi
+            sec=$(awk -v a="$t0" -v b="$(date +%s.%N)" 'BEGIN{printf "%.1f", b-a}')
+            note=""
+            [ "$r" = "不通" ] && note="8 秒內無法建立連線"
+            echo "| $label | $ip | $r | $sec | $note |"
+          }
+          test_one "對照：銀行官網 www.tcb-bank.com.tw" 61.219.233.144
+          for ip in 61.219.233.151 60.244.119.151; do test_one "13 學費代收 ars.tcb-bank.com.tw" "$ip"; done
+          for ip in 60.244.119.157 61.219.233.157; do test_one "17 Mpos mpos.tcb-bank.com.tw" "$ip"; done
+          echo
+          echo "目前 DNS 對這三個名稱解析到："
+          for h in www.tcb-bank.com.tw ars.tcb-bank.com.tw mpos.tcb-bank.com.tw; do
+            echo "- $h：$(getent ahostsv4 $h | awk '{print $1}' | sort -u | tr '\n' ' ')"
+          done
+          EOF
+          bash tcp.sh | tee -a "$GITHUB_STEP_SUMMARY"
